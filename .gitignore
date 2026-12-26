@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+config.json
+state.db
+state.db-shm
+state.db-wal
+bridge.lock
+logs/

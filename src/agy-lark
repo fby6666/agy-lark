@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LABEL="${AGY_LARK_LABEL:-com.agy-lark.bridge}"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+BASE="${AGY_LARK_HOME:-$HOME/.agy-lark}"
+UID_NUM="$(id -u)"
+OS_NAME="$(uname -s)"
+
+print_state() {
+  echo "=== Bridge State ==="
+  python3 - "$BASE" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import common
+cfg = common.load_config()
+name, cwd = common.get_active_project(cfg)
+cid = common.kv_get("active_conv_id", "") or "(new)"
+perm = common.kv_get("perm_mode", cfg.get("default_perm_mode", "turbo"))
+notify = common.kv_get("notify_mode", cfg.get("default_notify_mode", "tasks"))
+print("Active project :", name, f"({cwd})")
+print("Active conv    :", cid)
+print("Perm mode      :", perm)
+print("Notify mode    :", notify)
+PY
+  echo "=== Recent Bridge Logs ==="
+  tail -n 12 "$BASE/logs/bridge.log" 2>/dev/null || echo "(no logs yet)"
+}
+
+case "${1:-status}" in
+  start)
+    if [[ "$OS_NAME" == "Darwin" ]]; then
+      launchctl bootstrap "gui/$UID_NUM" "$PLIST" 2>/dev/null || launchctl kickstart -k "gui/$UID_NUM/$LABEL"
+      echo "Started $LABEL"
+    else
+      systemctl --user start agy-lark.service
+      echo "Started agy-lark.service"
+    fi
+    ;;
+  stop)
+    if [[ "$OS_NAME" == "Darwin" ]]; then
+      launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+      echo "Stopped $LABEL"
+    else
+      systemctl --user stop agy-lark.service || true
+      echo "Stopped agy-lark.service"
+    fi
+    ;;
+  restart)
+    if [[ "$OS_NAME" == "Darwin" ]]; then
+      launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+      sleep 1
+      launchctl bootstrap "gui/$UID_NUM" "$PLIST"
+      echo "Restarted $LABEL"
+    else
+      systemctl --user restart agy-lark.service
+      echo "Restarted agy-lark.service"
+    fi
+    ;;
+  status)
+    if [[ "$OS_NAME" == "Darwin" ]]; then
+      echo "=== LaunchAgent ($LABEL) ==="
+      launchctl print "gui/$UID_NUM/$LABEL" 2>&1 | grep -E "state =|pid =|last exit code" || echo "not loaded"
+    else
+      echo "=== systemd --user (agy-lark.service) ==="
+      systemctl --user status agy-lark.service --no-pager 2>&1 | head -n 12 || true
+    fi
+    print_state
+    ;;
+  logs)
+    tail -n 40 -f "$BASE/logs/bridge.log" "$BASE/logs/stop_hook.log"
+    ;;
+  *)
+    echo "Usage: agy-lark {status|start|stop|restart|logs}"
+    exit 1
+    ;;
+esac
