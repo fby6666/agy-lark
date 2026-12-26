@@ -74,11 +74,12 @@ echo "==> Installing scripts into $TARGET_DIR..."
 mkdir -p "$TARGET_DIR/logs"
 cp "$REPO_DIR/src/common.py" "$TARGET_DIR/common.py"
 cp "$REPO_DIR/src/stop_hook.py" "$TARGET_DIR/stop_hook.py"
+cp "$REPO_DIR/src/pre_tool_hook.py" "$TARGET_DIR/pre_tool_hook.py"
 cp "$REPO_DIR/src/bridge.py" "$TARGET_DIR/bridge.py"
 cp "$REPO_DIR/src/agy-lark" "$TARGET_DIR/agy-lark"
-chmod +x "$TARGET_DIR/stop_hook.py" "$TARGET_DIR/bridge.py" "$TARGET_DIR/agy-lark"
+chmod +x "$TARGET_DIR/stop_hook.py" "$TARGET_DIR/pre_tool_hook.py" "$TARGET_DIR/bridge.py" "$TARGET_DIR/agy-lark"
 
-"$PY_BIN" -m py_compile "$TARGET_DIR/common.py" "$TARGET_DIR/stop_hook.py" "$TARGET_DIR/bridge.py"
+"$PY_BIN" -m py_compile "$TARGET_DIR/common.py" "$TARGET_DIR/stop_hook.py" "$TARGET_DIR/pre_tool_hook.py" "$TARGET_DIR/bridge.py"
 
 if [[ ! -f "$TARGET_DIR/config.json" || "$FORCE_CONFIG" == "1" ]]; then
   echo "==> Writing $TARGET_DIR/config.json..."
@@ -100,7 +101,9 @@ cfg = {
     "agy_bin": agy_bin,
     "lark_bin": lark_bin,
     "default_perm_mode": "turbo",
+    "default_approve_mode": "feishu",
     "default_notify_mode": "tasks",
+    "approval_timeout_sec": 285,
     "stop_hook_min_tool_calls": 1,
     "stop_hook_min_duration_sec": 15,
     "task_timeout_sec": 1800,
@@ -114,14 +117,14 @@ else
   echo "==> Preserving existing $TARGET_DIR/config.json (pass --force-config to overwrite)"
 fi
 
-echo "==> Merging Antigravity global Stop hook into $HOOKS_FILE..."
+echo "==> Merging Antigravity global hooks (PreToolUse + Stop) into $HOOKS_FILE..."
 mkdir -p "$(dirname "$HOOKS_FILE")"
-"$PY_BIN" - "$HOOKS_FILE" "$PY_BIN" "$TARGET_DIR/stop_hook.py" <<'PY'
+"$PY_BIN" - "$HOOKS_FILE" "$PY_BIN" "$TARGET_DIR/stop_hook.py" "$TARGET_DIR/pre_tool_hook.py" <<'PY'
 import json, sys
 from pathlib import Path
 
 hooks_path = Path(sys.argv[1])
-py_bin, stop_hook = sys.argv[2], sys.argv[3]
+py_bin, stop_hook, pre_hook = sys.argv[2], sys.argv[3], sys.argv[4]
 
 data = {}
 if hooks_path.is_file():
@@ -134,13 +137,25 @@ if hooks_path.is_file():
         data = {}
 
 data["agy-lark-report"] = {
+    "PreToolUse": [
+        {
+            "matcher": "run_command|write_file|edit_file",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": f"{py_bin} {pre_hook}",
+                    "timeout": 300,
+                }
+            ],
+        }
+    ],
     "Stop": [
         {
             "type": "command",
             "command": f"{py_bin} {stop_hook}",
             "timeout": 20,
         }
-    ]
+    ],
 }
 hooks_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 PY

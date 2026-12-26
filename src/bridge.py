@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Persistent Feishu/Lark <-> Antigravity CLI two-way control bridge daemon."""
+"""Persistent Feishu/Lark <-> Antigravity CLI two-way control & remote approval bridge daemon."""
 
 from __future__ import annotations
 
@@ -27,6 +27,13 @@ HELP_TEXT = """**Antigravity 飞书操控指令**
 • 回复机器人任意消息：自动续接该消息对应的项目与会话
 • `@项目名 你的指令`：单次指定项目执行（例：`@my-project 看下 git status`）
 
+**远程审批（终端弹窗转飞书）**
+• 收到审批卡片后：直接点按钮，或回复 `y`（允许本次）/ `ya`（同类免问）/ `n`（拒绝）
+• 多条待审批时可指定编号：`y A2` / `ya A2` / `n A2`
+• `/approvals`：查看当前待审批列表
+• `/approve [feishu|auto|off]`：切换终端审批策略（`feishu`=飞书审批，`auto`=常规沙盒外自动放行，`off`=关闭）
+• `/allowlist [clear|rm <前缀>]`：查看或清理「同类免问」白名单
+
 **多项目切换**
 • `/projects`（或 `/p`）：查看全部可用项目
 • `/use <项目名或路径>`（或 `/cd ...`）：切换默认项目（支持别名或任意路径如 `~/Documents/foo`）
@@ -37,13 +44,17 @@ HELP_TEXT = """**Antigravity 飞书操控指令**
 • `/new [指令]`：在当前项目新开一个干净会话
 • `/sessions`（或 `/s`）：查看最近会话列表
 • `/resume <短ID>`：切换到指定历史会话
-• `/status`：查看当前项目、会话、权限模式与运行状态
+• `/status`：查看当前项目、会话、审批/权限模式与运行状态
 • `/cancel`：中止当前正在运行的任务
 
 **执行偏好**
-• `/perm [turbo|auto]`：切换免审批模式（`turbo`=全免确认，`auto`=安全自动）
+• `/perm [turbo|auto]`：切换飞书远程执行的免审批模式
 • `/model [default|模型名]`：指定或恢复默认模型
 • `/notify [tasks|all|off]`：终端完成汇报策略（`tasks`=仅任务，`all`=全部，`off`=关闭）"""
+
+APPROVE_WORDS = {"y", "yes", "ok", "allow", "1", "允许", "同意", "通过", "放行", "批准"}
+ALWAYS_WORDS = {"ya", "always", "all", "2", "总是允许", "同类免问", "记住", "永久允许"}
+DENY_WORDS = {"n", "no", "deny", "reject", "0", "拒绝", "不同意", "拦截", "取消"}
 
 
 class Bridge:
@@ -52,6 +63,7 @@ class Bridge:
         self.stop_event = threading.Event()
         self.started_at_ms = int(time.time() * 1000)
         self.consumer_proc: Optional[subprocess.Popen[str]] = None
+        self.card_consumer_proc: Optional[subprocess.Popen[str]] = None
 
         self.cwd_locks_guard = threading.Lock()
         self.cwd_locks: dict[str, threading.Lock] = {}
@@ -74,6 +86,9 @@ class Bridge:
     def _perm_mode(self) -> str:
         return common.kv_get("perm_mode", self.cfg.get("default_perm_mode", "turbo")) or "turbo"
 
+    def _approve_mode(self) -> str:
+        return common.kv_get("approve_mode", self.cfg.get("default_approve_mode", "feishu")) or "feishu"
+
     def _notify_mode(self) -> str:
         return common.kv_get("notify_mode", self.cfg.get("default_notify_mode", "tasks")) or "tasks"
 
@@ -85,6 +100,138 @@ class Bridge:
             self.cfg, msg_id, text, fallback_open_id=open_id, timeout=15, logger=logger
         )
 
+    # ---------- Approval decision handling ----------
+
+    def _apply_approval_decision(
+        self,
+        approval_id: str,
+        op: str,
+        decided_by: str,
+    ) -> tuple[bool, Optional[dict[str, Any]], str]:
+        row = common.get_approval(approval_id)
+        if not row:
+            return False, None, f"未找到审批编号 `#{approval_id}`。"
+        if row["status"] != "pending":
+            return False, row, f"审批 `#{row['approval_id']}` 已处理过（状态：`{row['status']}`）。"
+
+        if op == "approve":
+            status = "approved"
+            msg = f"✅ 已批准 `#{row['approval_id']}`（{row['project_name']}）"
+        elif op == "always":
+            prefix_key = row.get("prefix_key") or ""
+            if prefix_key:
+                common.add_approved_prefix(prefix_key)
+                status = "always"
+                msg = f"🔓 已批准 `#{row['approval_id']}`，并将 `{prefix_key}` 加入同类免审批白名单"
+            else:
+                status = "approved"
+                msg = f"✅ 已批准 `#{row['approval_id']}`（高危命令不加入白名单，仅放行本次）"
+        else:
+            status = "denied"
+            msg = f"❌ 已拒绝 `#{row['approval_id']}`（{row['project_name']}）"
+
+        ok = common.resolve_approval(row["approval_id"], status, decided_by=decided_by)
+        if not ok:
+            return False, row, f"审批 `#{row['approval_id']}` 已被其他操作处理。"
+        updated_row = common.get_approval(row["approval_id"]) or row
+        return True, updated_row, msg
+
+    def _try_handle_approval_text(self, event: dict[str, Any], text: str, msg_id: str, open_id: str) -> bool:
+        tokens = text.strip().split()
+        if not tokens:
+            return False
+
+        word = tokens[0].lower()
+        if word in APPROVE_WORDS:
+            op = "approve"
+        elif word in ALWAYS_WORDS:
+            op = "always"
+        elif word in DENY_WORDS:
+            op = "deny"
+        else:
+            return False
+
+        target_approval: Optional[dict[str, Any]] = None
+
+        # 1. Explicit approval ID: e.g. "y A3" or "n #A3"
+        if len(tokens) == 2 and re.match(r"^#?[Aa]\d+$", tokens[1]):
+            target_approval = common.get_approval(tokens[1])
+            if not target_approval:
+                self._reply(msg_id, f"未找到审批编号 `{tokens[1]}`。", open_id)
+                return True
+        elif len(tokens) > 2:
+            # Probably a normal sentence starting with "ok ..." or "no ..."
+            return False
+        else:
+            # 2. Direct reply to an approval card message
+            for parent_id in (event.get("reply_to"), event.get("root_id")):
+                if parent_id:
+                    found = common.find_approval_by_message_id(parent_id)
+                    if found:
+                        target_approval = found
+                        break
+            # 3. Standalone short y/ya/n when pending approval exists
+            if not target_approval:
+                pending = common.list_pending_approvals()
+                if not pending:
+                    return False
+                target_approval = pending[0]
+
+        _, _, feedback = self._apply_approval_decision(
+            target_approval["approval_id"], op, decided_by=open_id
+        )
+        self._reply(msg_id, feedback, open_id)
+        return True
+
+    def _on_card_action(self, event: dict[str, Any]) -> None:
+        cfg = self._reload_cfg()
+        operator_id = event.get("operator_id") or ""
+        if operator_id not in set(cfg.get("allowed_open_ids") or []):
+            logger.warning("ignored card action from unauthorized operator_id=%s", operator_id)
+            return
+
+        event_id = event.get("event_id") or ""
+        if event_id and not common.mark_processed(f"card:{event_id}"):
+            return
+
+        raw_val = event.get("action_value")
+        val: dict[str, Any] = {}
+        if isinstance(raw_val, dict):
+            val = raw_val
+        elif isinstance(raw_val, str) and raw_val.strip():
+            try:
+                parsed = json.loads(raw_val)
+                if isinstance(parsed, dict):
+                    val = parsed
+            except json.JSONDecodeError:
+                pass
+
+        op = str(val.get("op") or "").lower()
+        approval_id = str(val.get("id") or "")
+        if op not in ("approve", "always", "deny") or not approval_id:
+            return
+
+        logger.info("card action op=%s id=%s by=%s", op, approval_id, operator_id)
+        _, row, _ = self._apply_approval_decision(approval_id, op, decided_by=operator_id)
+
+        token = event.get("token") or ""
+        if token and row:
+            new_card = common.build_approval_card(
+                approval_id=row["approval_id"],
+                project_name=row["project_name"],
+                conv_id=row["conv_id"],
+                tool_name=row["tool_name"],
+                reason_tag=row["reason_tag"],
+                command_preview=row["command_preview"],
+                cwd=row["cwd"],
+                summary=row["summary"],
+                resolved_status=row["status"],
+                prefix_key=row["prefix_key"],
+            )
+            common.update_lark_card_by_token(cfg, token, new_card, timeout=12, logger=logger)
+
+    # ---------- Slash commands ----------
+
     def _handle_command(self, text: str, msg_id: str, open_id: str) -> bool:
         parts = text.strip().split(maxsplit=2)
         cmd = parts[0].lower()
@@ -94,6 +241,62 @@ class Bridge:
 
         if cmd in ("/help", "/h"):
             self._reply(msg_id, HELP_TEXT, open_id)
+            return True
+
+        if cmd == "/approvals":
+            pending = common.list_pending_approvals()
+            if not pending:
+                self._reply(msg_id, "当前没有待审批的命令。", open_id)
+                return True
+            lines = ["**当前待审批命令**\n"]
+            for r in pending:
+                age = int(time.time() - r["created_at"])
+                lines.append(
+                    f"• `#{r['approval_id']}` **{r['project_name']}** ({age}s 前) `{r['tool_name']}`：{r['command_preview'][:80]}"
+                )
+            lines.append("\n回复 `y <编号>` 允许 / `ya <编号>` 同类免问 / `n <编号>` 拒绝。")
+            self._reply(msg_id, "\n".join(lines), open_id)
+            return True
+
+        if cmd == "/approve":
+            if arg1.lower() in ("feishu", "auto", "off"):
+                common.kv_set("approve_mode", arg1.lower())
+                descs = {
+                    "feishu": "终端遇到沙盒外/工作区外/高危命令时推飞书卡片审批",
+                    "auto": "常规沙盒外命令自动放行（高危命令仍走飞书审批）",
+                    "off": "关闭飞书审批拦截，全部交回本地终端处理",
+                }
+                self._reply(
+                    msg_id, f"✅ 终端审批模式已切换为 **{arg1.lower()}**（{descs[arg1.lower()]}）", open_id
+                )
+            else:
+                self._reply(
+                    msg_id,
+                    f"当前终端审批模式：`{self._approve_mode()}`\n可选：`/approve feishu` | `/approve auto` | `/approve off`",
+                    open_id,
+                )
+            return True
+
+        if cmd == "/allowlist":
+            if arg1.lower() == "clear":
+                n = common.clear_approved_prefixes()
+                self._reply(msg_id, f"已清空 {n} 条「同类免问」白名单记录。", open_id)
+                return True
+            if arg1.lower() == "rm" and arg2:
+                removed = common.remove_approved_prefix(arg2)
+                self._reply(
+                    msg_id,
+                    f"已移除白名单：`{arg2}`" if removed else f"未找到白名单条目：`{arg2}`",
+                    open_id,
+                )
+                return True
+            items = common.list_approved_prefixes()
+            if not items:
+                self._reply(msg_id, "「同类免问」白名单为空。", open_id)
+                return True
+            lines = ["**「同类免问」白名单**\n"] + [f"• `{x}`" for x in items]
+            lines.append("\n清理全部：`/allowlist clear`；移除单条：`/allowlist rm <前缀>`")
+            self._reply(msg_id, "\n".join(lines), open_id)
             return True
 
         if cmd in ("/projects", "/p", "/ls"):
@@ -225,11 +428,13 @@ class Bridge:
             cid = common.kv_get("active_conv_id", "") or ""
             sid = f"`#{common.short_id(cid)}`" if cid else "（新会话）"
             model = self._model() or "默认"
+            pending = common.list_pending_approvals()
             lines = [
                 "**Antigravity Bridge 状态**",
                 f"• 当前项目：**{name}** (`{cwd}`)",
                 f"• 当前会话：{sid}",
-                f"• 权限模式：`{self._perm_mode()}`",
+                f"• 终端审批：`{self._approve_mode()}`（待审批 {len(pending)} 条）",
+                f"• 远程权限：`{self._perm_mode()}`",
                 f"• 模型设置：`{model}`",
                 f"• 终端汇报：`{self._notify_mode()}`",
             ]
@@ -279,9 +484,9 @@ class Bridge:
             if arg1.lower() in ("turbo", "auto"):
                 common.kv_set("perm_mode", arg1.lower())
                 desc = "全免审批（`--dangerously-skip-permissions`）" if arg1.lower() == "turbo" else "智能自动（`--mode auto`）"
-                self._reply(msg_id, f"✅ 权限模式已切换为 **{arg1.lower()}**（{desc}）", open_id)
+                self._reply(msg_id, f"✅ 远程权限模式已切换为 **{arg1.lower()}**（{desc}）", open_id)
             else:
-                self._reply(msg_id, f"当前权限模式：`{self._perm_mode()}`\n可选：`/perm turbo` 或 `/perm auto`", open_id)
+                self._reply(msg_id, f"当前远程权限模式：`{self._perm_mode()}`\n可选：`/perm turbo` 或 `/perm auto`", open_id)
             return True
 
         if cmd == "/model":
@@ -527,10 +732,114 @@ class Bridge:
             if self._handle_command(text, msg_id, sender_id):
                 return
 
+        if self._try_handle_approval_text(event, text, msg_id, sender_id):
+            return
+
         prompt, conv_id, project_name, cwd = self._route_message(event, text)
         self._dispatch_task(prompt, conv_id, project_name, cwd, msg_id, sender_id)
 
+    # ---------- Event consumer loops ----------
+
+    def _run_card_consumer(self) -> None:
+        """Background consumer for Interactive Card button callbacks (optional until enabled in Feishu console)."""
+        backoff = 5
+        warned_unsubscribed = False
+        while not self.stop_event.is_set():
+            cfg = self._reload_cfg()
+            lark_bin = cfg.get("lark_bin", "lark-cli")
+            cmd = [lark_bin, "event", "consume", "card.action.trigger", "--as", "bot"]
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    env=common.build_env(),
+                )
+                self.card_consumer_proc = proc
+            except Exception as exc:
+                logger.warning("failed spawning card.action.trigger consumer: %s", exc)
+                self.stop_event.wait(60)
+                continue
+
+            unsubscribed = threading.Event()
+            ready_evt = threading.Event()
+
+            def _drain_stderr() -> None:
+                assert proc.stderr is not None
+                for line in proc.stderr:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    if "failed_precondition" in s or "not subscribed" in s:
+                        unsubscribed.set()
+                        if not warned_unsubscribed:
+                            logger.info("[card-event] %s", s)
+                    else:
+                        logger.info("[card-event] %s", s)
+                        if "[event] ready" in s:
+                            ready_evt.set()
+
+            err_t = threading.Thread(target=_drain_stderr, daemon=True)
+            err_t.start()
+
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    if self.stop_event.is_set():
+                        break
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        evt = json.loads(s)
+                    except json.JSONDecodeError:
+                        continue
+                    if evt.get("ok") is False and (evt.get("error") or {}).get("subtype") == "failed_precondition":
+                        unsubscribed.set()
+                        if not warned_unsubscribed:
+                            hint = (evt.get("error") or {}).get("hint", "")
+                            logger.info(
+                                "[card-event] card.action.trigger not subscribed yet (text replies y/ya/n still work!). %s",
+                                hint,
+                            )
+                        continue
+                    backoff = 5
+                    warned_unsubscribed = False
+                    try:
+                        self._on_card_action(evt)
+                    except Exception as exc:
+                        logger.exception("error handling card action: %s", exc)
+            finally:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        proc.kill()
+                self.card_consumer_proc = None
+
+            if not self.stop_event.is_set():
+                if unsubscribed.is_set():
+                    warned_unsubscribed = True
+                    # Retry lazily every 5 minutes until user enables callback in Feishu console
+                    self.stop_event.wait(300)
+                else:
+                    if ready_evt.is_set():
+                        backoff = 5
+                    self.stop_event.wait(backoff)
+                    backoff = min(backoff * 2, 60)
+
     def run_forever(self) -> None:
+        card_thread = threading.Thread(target=self._run_card_consumer, daemon=True)
+        card_thread.start()
+
         backoff = 2
         while not self.stop_event.is_set():
             cfg = self._reload_cfg()
@@ -607,13 +916,14 @@ class Bridge:
     def shutdown(self) -> None:
         logger.info("shutting down bridge...")
         self.stop_event.set()
-        if self.consumer_proc and self.consumer_proc.poll() is None:
-            try:
-                if self.consumer_proc.stdin:
-                    self.consumer_proc.stdin.close()
-                self.consumer_proc.terminate()
-            except Exception:
-                pass
+        for proc in (self.consumer_proc, self.card_consumer_proc):
+            if proc and proc.poll() is None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                    proc.terminate()
+                except Exception:
+                    pass
 
 
 def main() -> None:

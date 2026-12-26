@@ -16,9 +16,10 @@ zero-dependency Python bridge (`~/.agy-lark/`) plus global Antigravity `Stop` ho
 
 ## Architecture
 
-1. **Outbound (Terminal → Feishu)**: Antigravity global `Stop` hook (`~/.gemini/config/hooks.json` → `~/.agy-lark/stop_hook.py`) inspects `transcriptPath` when a turn finishes (`NO_TOOL_CALL` + `fullyIdle: true`, or `ERROR`), formats a concise Markdown report, sends it via `lark-cli im +messages-send --as bot`, and saves `message_id -> (conversation_id, project, cwd)` in `~/.agy-lark/state.db` (SQLite WAL).
-2. **Inbound (Feishu → Local `agy`)**: A persistent background daemon (`~/.agy-lark/bridge.py`, managed by macOS `launchd` or Linux `systemd --user`) streams real-time `im.message.receive_v1` events via `lark-cli event consume im.message.receive_v1 --as bot`, validates the sender against `allowed_open_ids`, routes messages by `@project` / `reply_to` thread / active project, and runs `agy [--resume <id>] -p <prompt> --output-format json`.
-3. **Anti-Duplicate Guard**: `bridge.py` injects `AGY_LARK_BRIDGE=1` into spawned `agy -p` subprocesses; `stop_hook.py` exits silently when `AGY_LARK_BRIDGE=1` so Lark-triggered turns are replied to once in-thread rather than double-posted.
+1. **Outbound Completion (Terminal → Feishu)**: Antigravity global `Stop` hook (`~/.gemini/config/hooks.json` → `~/.agy-lark/stop_hook.py`) inspects `transcriptPath` when a turn finishes (`NO_TOOL_CALL` + `fullyIdle: true`, or `ERROR`), formats a concise Markdown report, sends it via `lark-cli im +messages-send --as bot`, and saves `message_id -> (conversation_id, project, cwd)` in `~/.agy-lark/state.db` (SQLite WAL).
+2. **Remote Approval (Terminal `PreToolUse` → Feishu Card/Reply → Unblock)**: Global `PreToolUse` hook (`~/.agy-lark/pre_tool_hook.py`, `timeout: 300`) intercepts `BypassSandbox` commands, out-of-workspace writes, and hard-dangerous commands, sends a Feishu Interactive Card 2.0 (`✅ 允许本次` / `🔓 同类免问` / `❌ 拒绝`), and polls SQLite until resolved via either `card.action.trigger` button click or text reply (`y` / `ya` / `n`), emitting `{"decision": "allow"}` or `{"decision": "deny"}` (or falling back to `"ask"` on timeout).
+3. **Inbound Control (Feishu → Local `agy`)**: A persistent background daemon (`~/.agy-lark/bridge.py`, managed by macOS `launchd` or Linux `systemd --user`) streams real-time `im.message.receive_v1` (plus optional `card.action.trigger`) events via `lark-cli event consume`, validates the sender against `allowed_open_ids`, handles approval clicks/replies, routes prompts by `@project` / `reply_to` thread / active project, and runs `agy [--resume <id>] -p <prompt> --output-format json`.
+4. **Anti-Duplicate Guard**: `bridge.py` injects `AGY_LARK_BRIDGE=1` into spawned `agy -p` subprocesses; both `stop_hook.py` and `pre_tool_hook.py` exit silently when `AGY_LARK_BRIDGE=1`.
 
 ## Step 1: Verify Live Prerequisites
 
@@ -72,6 +73,7 @@ Confirm:
 
 ## Feishu Control Quick Reference
 
+- Remote approvals: click buttons on card (after subscribing `card.action.trigger`) or reply `y` / `ya` / `n`; `/approvals`, `/approve feishu|auto|off`, `/allowlist [clear|rm <prefix>]`.
 - Daily use: send text (continues active project & session), reply to any bot message (auto-resumes that exact project & session), or `@project <instruction>` (one-shot route).
 - Projects: `/projects`, `/use <name|path>`, `/add <alias> <path>`, `/rm <alias>`.
 - Sessions: `/new [prompt]`, `/sessions`, `/resume <short_id>`, `/status`, `/cancel`.

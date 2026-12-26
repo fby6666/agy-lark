@@ -24,7 +24,6 @@ class AgyLarkTests(unittest.TestCase):
         self.agy_home.mkdir(parents=True, exist_ok=True)
         os.environ["AGY_LARK_HOME"] = str(self.agy_home)
 
-        # Create two mock project repos
         self.projects_root = self.home / "Documents"
         self.repo_a = self.projects_root / "alpha"
         self.repo_b = self.projects_root / "beta"
@@ -40,7 +39,9 @@ class AgyLarkTests(unittest.TestCase):
             "agy_bin": "agy",
             "lark_bin": "lark-cli",
             "default_perm_mode": "turbo",
+            "default_approve_mode": "feishu",
             "default_notify_mode": "tasks",
+            "approval_timeout_sec": 30,
             "stop_hook_min_tool_calls": 1,
             "stop_hook_min_duration_sec": 15,
             "task_timeout_sec": 60,
@@ -50,10 +51,12 @@ class AgyLarkTests(unittest.TestCase):
 
         import common
         import stop_hook
+        import pre_tool_hook
         import bridge
 
         self.common = importlib.reload(common)
         self.stop_hook = importlib.reload(stop_hook)
+        self.pre_tool_hook = importlib.reload(pre_tool_hook)
         self.bridge = importlib.reload(bridge)
 
     def tearDown(self) -> None:
@@ -133,14 +136,12 @@ class AgyLarkTests(unittest.TestCase):
 
     def test_bridge_routing_and_json_extract(self) -> None:
         b = self.bridge.Bridge()
-        # Route via @beta prefix
         prompt, cid, pname, cwd = b._route_message({}, "@beta check git status")
         self.assertEqual(prompt, "check git status")
         self.assertEqual(pname, "beta")
         self.assertEqual(cwd, str(self.repo_b.resolve()))
         self.assertEqual(cid, "")
 
-        # Route via reply_to tracked bot message
         self.common.record_message_map(
             "om_prev", "11223344-5566", "beta", str(self.repo_b.resolve())
         )
@@ -149,11 +150,106 @@ class AgyLarkTests(unittest.TestCase):
         self.assertEqual(cid2, "11223344-5566")
         self.assertEqual(pname2, "beta")
 
-        # JSON extraction with noisy prefix logs
         noisy = "INFO starting...\n" + json.dumps({"conversation_id": "abc", "status": "OK", "response": "done"})
         parsed = b._extract_agy_json(noisy)
         self.assertEqual(parsed["conversation_id"], "abc")
         self.assertEqual(parsed["response"], "done")
+
+    def test_pre_tool_inspection_and_prefix_extraction(self) -> None:
+        # Normal sandboxed command should NOT trigger Feishu approval
+        safe_payload = {
+            "workspacePaths": [str(self.repo_a)],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+        }
+        self.assertIsNone(self.pre_tool_hook.inspect_tool_call(safe_payload))
+
+        # BypassSandbox command MUST trigger approval with clean prefix
+        bypass_payload = {
+            "workspacePaths": [str(self.repo_a)],
+            "toolCall": {
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "gh repo view fby6666/agy-lark",
+                    "BypassSandbox": True,
+                    "toolSummary": "Check GitHub repo",
+                },
+            },
+        }
+        req = self.pre_tool_hook.inspect_tool_call(bypass_payload)
+        self.assertIsNotNone(req)
+        self.assertEqual(req["prefix_key"], "run_command:gh repo")
+        self.assertFalse(req["hard_danger"])
+
+        # Hard danger command MUST trigger even without BypassSandbox, and have empty prefix (no always-allow)
+        danger_payload = {
+            "workspacePaths": [str(self.repo_a)],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /tmp/foo"}},
+        }
+        req_danger = self.pre_tool_hook.inspect_tool_call(danger_payload)
+        self.assertIsNotNone(req_danger)
+        self.assertTrue(req_danger["hard_danger"])
+        self.assertEqual(req_danger["prefix_key"], "")
+
+        # In-workspace write_file should NOT trigger; outside workspace MUST trigger
+        in_ws = {
+            "workspacePaths": [str(self.repo_a)],
+            "toolCall": {"name": "write_file", "args": {"Path": str(self.repo_a / "a.py")}},
+        }
+        self.assertIsNone(self.pre_tool_hook.inspect_tool_call(in_ws))
+
+        out_ws = {
+            "workspacePaths": [str(self.repo_a)],
+            "toolCall": {"name": "write_file", "args": {"Path": str(self.repo_b / "b.py")}},
+        }
+        req_out = self.pre_tool_hook.inspect_tool_call(out_ws)
+        self.assertIsNotNone(req_out)
+        self.assertEqual(req_out["reason_tag"], "工作区外写文件")
+
+    def test_approval_card_and_bridge_resolution(self) -> None:
+        aid = self.common.next_approval_id()
+        self.assertEqual(aid, "A1")
+        self.common.create_approval(
+            approval_id=aid,
+            conv_id="abcdef12-3456",
+            project_name="alpha",
+            cwd=str(self.repo_a),
+            tool_name="run_command",
+            prefix_key="run_command:ssh",
+            summary="Check GPU",
+            command_preview="ssh gpu nvidia-smi",
+            reason_tag="沙盒外执行",
+        )
+        self.common.set_approval_message_id(aid, "om_card_1")
+
+        card = self.common.build_approval_card(
+            approval_id=aid,
+            project_name="alpha",
+            conv_id="abcdef12-3456",
+            tool_name="run_command",
+            reason_tag="沙盒外执行",
+            command_preview="ssh gpu nvidia-smi",
+            cwd=str(self.repo_a),
+            prefix_key="run_command:ssh",
+        )
+        self.assertEqual(card["schema"], "2.0")
+        self.assertEqual(card["header"]["template"], "orange")
+
+        b = self.bridge.Bridge()
+        replies: list[str] = []
+        b._reply = lambda _mid, txt, _oid: replies.append(txt) or "om_reply"  # type: ignore[method-assign]
+
+        handled = b._try_handle_approval_text(
+            {"reply_to": "om_card_1"}, "ya", "om_user_1", "ou_test_user"
+        )
+        self.assertTrue(handled)
+        row = self.common.get_approval(aid)
+        self.assertEqual(row["status"], "always")
+        self.assertTrue(self.common.is_prefix_approved("run_command:ssh"))
+        self.assertTrue(any("白名单" in r for r in replies))
+
+        # Second resolution should report already handled
+        ok, _, _ = b._apply_approval_decision(aid, "deny", "ou_test_user")
+        self.assertFalse(ok)
 
 
 if __name__ == "__main__":

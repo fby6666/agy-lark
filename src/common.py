@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared config, SQLite state, project resolution, and Lark CLI helpers for agy-lark."""
+"""Shared config, SQLite state, project resolution, approval cards, and Lark CLI helpers."""
 
 from __future__ import annotations
 
@@ -104,6 +104,30 @@ def get_db() -> sqlite3.Connection:
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS approvals (
+            approval_id TEXT PRIMARY KEY,
+            conv_id TEXT DEFAULT '',
+            project_name TEXT NOT NULL,
+            cwd TEXT DEFAULT '',
+            tool_name TEXT NOT NULL,
+            prefix_key TEXT NOT NULL,
+            summary TEXT DEFAULT '',
+            command_preview TEXT DEFAULT '',
+            reason_tag TEXT DEFAULT '',
+            message_id TEXT DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            decided_by TEXT DEFAULT '',
+            created_at REAL NOT NULL,
+            decided_at REAL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_approvals_msg ON approvals(message_id);
+
+        CREATE TABLE IF NOT EXISTS approved_prefixes (
+            prefix_key TEXT PRIMARY KEY,
+            created_at REAL NOT NULL
+        );
         """
     )
     return conn
@@ -198,6 +222,282 @@ def mark_processed(message_id: str) -> bool:
             (message_id, time.time()),
         )
         return cur.rowcount > 0
+
+
+# ---------- Remote approval helpers ----------
+
+
+def next_approval_id() -> str:
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT value FROM kv WHERE key = 'approval_seq'").fetchone()
+        seq = int(row["value"]) + 1 if row else 1
+        conn.execute(
+            "INSERT INTO kv(key, value) VALUES('approval_seq', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(seq),),
+        )
+        return f"A{seq}"
+
+
+def create_approval(
+    approval_id: str,
+    conv_id: str,
+    project_name: str,
+    cwd: str,
+    tool_name: str,
+    prefix_key: str,
+    summary: str,
+    command_preview: str,
+    reason_tag: str,
+) -> None:
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO approvals(
+                approval_id, conv_id, project_name, cwd, tool_name, prefix_key,
+                summary, command_preview, reason_tag, status, created_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            """,
+            (
+                approval_id,
+                conv_id,
+                project_name,
+                cwd,
+                tool_name,
+                prefix_key,
+                summary[:200],
+                command_preview[:1200],
+                reason_tag,
+                time.time(),
+            ),
+        )
+
+
+def set_approval_message_id(approval_id: str, message_id: str) -> None:
+    if not message_id:
+        return
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE approvals SET message_id = ? WHERE approval_id = ?",
+            (message_id, approval_id),
+        )
+
+
+def get_approval(approval_id: str) -> Optional[dict[str, Any]]:
+    aid = approval_id.strip().lstrip("#").upper()
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM approvals WHERE upper(approval_id) = ?", (aid,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def find_approval_by_message_id(message_id: str) -> Optional[dict[str, Any]]:
+    if not message_id:
+        return None
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM approvals WHERE message_id = ? ORDER BY created_at DESC LIMIT 1",
+            (message_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def list_pending_approvals(max_age_sec: int = 360) -> list[dict[str, Any]]:
+    cutoff = time.time() - max_age_sec
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM approvals WHERE status = 'pending' AND created_at >= ? ORDER BY created_at DESC",
+            (cutoff,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def resolve_approval(approval_id: str, status: str, decided_by: str = "") -> bool:
+    """Atomically resolve a pending approval. Returns True if transitioned from pending."""
+    aid = approval_id.strip().lstrip("#").upper()
+    with get_db() as conn:
+        cur = conn.execute(
+            """
+            UPDATE approvals
+            SET status = ?, decided_by = ?, decided_at = ?
+            WHERE upper(approval_id) = ? AND status = 'pending'
+            """,
+            (status, decided_by, time.time(), aid),
+        )
+        return cur.rowcount > 0
+
+
+def is_prefix_approved(prefix_key: str) -> bool:
+    if not prefix_key:
+        return False
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM approved_prefixes WHERE prefix_key = ?", (prefix_key,)
+        ).fetchone()
+        return row is not None
+
+
+def add_approved_prefix(prefix_key: str) -> None:
+    if not prefix_key:
+        return
+    with get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO approved_prefixes(prefix_key, created_at) VALUES(?, ?)",
+            (prefix_key, time.time()),
+        )
+
+
+def remove_approved_prefix(prefix_key: str) -> bool:
+    with get_db() as conn:
+        cur = conn.execute(
+            "DELETE FROM approved_prefixes WHERE prefix_key = ?", (prefix_key,)
+        )
+        return cur.rowcount > 0
+
+
+def clear_approved_prefixes() -> int:
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM approved_prefixes")
+        return cur.rowcount
+
+
+def list_approved_prefixes() -> list[str]:
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT prefix_key FROM approved_prefixes ORDER BY created_at DESC"
+        ).fetchall()
+        return [r["prefix_key"] for r in rows]
+
+
+def build_approval_card(
+    approval_id: str,
+    project_name: str,
+    conv_id: str,
+    tool_name: str,
+    reason_tag: str,
+    command_preview: str,
+    cwd: str,
+    summary: str = "",
+    resolved_status: Optional[str] = None,
+    prefix_key: str = "",
+    allow_always: bool = True,
+) -> dict[str, Any]:
+    sid = short_id(conv_id) or "local"
+    preview = (command_preview or "").strip()
+    if len(preview) > 650:
+        preview = preview[:650] + "\n... (已截断)"
+    # Escape triple backticks inside preview
+    safe_preview = preview.replace("```", "'''")
+
+    info_lines = [f"**工具**：`{tool_name}`（{reason_tag}）"]
+    if summary:
+        info_lines.append(f"**摘要**：{summary}")
+    if cwd:
+        info_lines.append(f"**目录**：`{cwd}`")
+    info_lines.append(f"```bash\n{safe_preview}\n```")
+    body_md = "\n".join(info_lines)
+
+    if resolved_status == "approved":
+        template = "green"
+        title = f"✅ [{project_name} · #{sid}] 已批准 #{approval_id}"
+        footer_md = "<font color='green'>已放行本次执行</font>"
+        buttons = []
+    elif resolved_status == "always":
+        template = "blue"
+        title = f"🔓 [{project_name} · #{sid}] 已批准并记住 #{approval_id}"
+        footer_md = f"<font color='blue'>已放行并将 `{prefix_key}` 加入同类免审批白名单</font>"
+        buttons = []
+    elif resolved_status == "denied":
+        template = "red"
+        title = f"❌ [{project_name} · #{sid}] 已拒绝 #{approval_id}"
+        footer_md = "<font color='red'>已拦截本次执行</font>"
+        buttons = []
+    elif resolved_status == "expired":
+        template = "grey"
+        title = f"⏱️ [{project_name} · #{sid}] 审批已超时 #{approval_id}"
+        footer_md = "<font color='grey'>已回退至终端弹窗</font>"
+        buttons = []
+    else:
+        template = "orange"
+        title = f"🔐 [{project_name} · #{sid}] 需要审批 #{approval_id}"
+        cols = [
+            {
+                "tag": "column",
+                "width": "auto",
+                "elements": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "✅ 允许本次"},
+                        "type": "primary",
+                        "behaviors": [
+                            {"type": "callback", "value": {"op": "approve", "id": approval_id}}
+                        ],
+                    }
+                ],
+            }
+        ]
+        if allow_always and prefix_key:
+            cols.append(
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "🔓 同类免问"},
+                            "type": "default",
+                            "behaviors": [
+                                {"type": "callback", "value": {"op": "always", "id": approval_id}}
+                            ],
+                        }
+                    ],
+                }
+            )
+        cols.append(
+            {
+                "tag": "column",
+                "width": "auto",
+                "elements": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "❌ 拒绝"},
+                        "type": "danger",
+                        "behaviors": [
+                            {"type": "callback", "value": {"op": "deny", "id": approval_id}}
+                        ],
+                    }
+                ],
+            }
+        )
+        buttons = [
+            {
+                "tag": "column_set",
+                "flex_mode": "none",
+                "horizontal_spacing": "8px",
+                "columns": cols,
+            }
+        ]
+        hint_always = " / `ya`（同类免问）" if (allow_always and prefix_key) else ""
+        footer_md = (
+            f"<font color='grey'>点按钮或直接回复 `y`（允许）{hint_always} / `n`（拒绝）；"
+            "5 分钟未响应自动回退终端</font>"
+        )
+
+    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": body_md}]
+    elements.extend(buttons)
+    elements.append({"tag": "markdown", "content": footer_md})
+
+    return {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": template,
+            "title": {"tag": "plain_text", "content": title},
+        },
+        "body": {"elements": elements},
+    }
 
 
 def find_conv_by_prefix(prefix: str) -> Optional[dict[str, Any]]:
@@ -407,6 +707,81 @@ def send_lark_dm(
     if logger:
         logger.error("plain text send failed (%s): %s %s", res2.returncode, res2.stdout[:200], res2.stderr[:200])
     return None
+
+
+def send_lark_card(
+    cfg: dict[str, Any],
+    open_id: str,
+    card_dict: dict[str, Any],
+    fallback_md: str = "",
+    timeout: int = 15,
+    logger: Optional[logging.Logger] = None,
+) -> Optional[str]:
+    lark_bin = cfg.get("lark_bin", "lark-cli")
+    cmd = [
+        lark_bin,
+        "im",
+        "+messages-send",
+        "--as",
+        "bot",
+        "--user-id",
+        open_id,
+        "--msg-type",
+        "interactive",
+        "--content",
+        "-",
+    ]
+    res = subprocess.run(
+        cmd,
+        input=json.dumps(card_dict, ensure_ascii=False),
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        env=build_env(),
+    )
+    if res.returncode == 0:
+        return _parse_lark_message_id(res.stdout)
+    if logger:
+        logger.warning("interactive card send failed (%s): %s %s", res.returncode, res.stdout[:200], res.stderr[:200])
+    if fallback_md:
+        return send_lark_dm(cfg, open_id, fallback_md, timeout=timeout, logger=logger)
+    return None
+
+
+def update_lark_card_by_token(
+    cfg: dict[str, Any],
+    token: str,
+    card_dict: dict[str, Any],
+    timeout: int = 12,
+    logger: Optional[logging.Logger] = None,
+) -> bool:
+    if not token:
+        return False
+    lark_bin = cfg.get("lark_bin", "lark-cli")
+    payload = {"token": token, "card": card_dict}
+    cmd = [
+        lark_bin,
+        "api",
+        "POST",
+        "/open-apis/interactive/v1/card/update",
+        "--as",
+        "bot",
+        "--data",
+        "-",
+    ]
+    res = subprocess.run(
+        cmd,
+        input=json.dumps(payload, ensure_ascii=False),
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        env=build_env(),
+    )
+    if res.returncode == 0:
+        return True
+    if logger:
+        logger.warning("card update failed (%s): %s %s", res.returncode, res.stdout[:200], res.stderr[:200])
+    return False
 
 
 def reply_lark_msg(

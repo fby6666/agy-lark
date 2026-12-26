@@ -17,9 +17,12 @@ cfg = common.load_config()
 name, cwd = common.get_active_project(cfg)
 cid = common.kv_get("active_conv_id", "") or "(new)"
 perm = common.kv_get("perm_mode", cfg.get("default_perm_mode", "turbo"))
+approve = common.kv_get("approve_mode", cfg.get("default_approve_mode", "feishu"))
 notify = common.kv_get("notify_mode", cfg.get("default_notify_mode", "tasks"))
+pending = len(common.list_pending_approvals())
 print("Active project :", name, f"({cwd})")
 print("Active conv    :", cid)
+print("Approve mode   :", approve, f"(pending: {pending})")
 print("Perm mode      :", perm)
 print("Notify mode    :", notify)
 PY
