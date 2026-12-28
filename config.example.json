@@ -13,7 +13,7 @@
   "agy_bin": "/opt/homebrew/bin/agy",
   "lark_bin": "/opt/homebrew/bin/lark-cli",
   "default_perm_mode": "turbo",
-  "default_approve_mode": "feishu",
+  "default_approve_mode": "dual",
   "default_notify_mode": "tasks",
   "approval_timeout_sec": 285,
   "stop_hook_min_tool_calls": 1,

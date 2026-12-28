@@ -3,7 +3,7 @@
 **Antigravity CLI (`agy`) × 飞书 / Lark 双向操控与任务自动汇报工具**
 
 - **终端干完自动汇报**：全局 Antigravity `Stop` Hook，任意项目任务结束（或异常中断）自动提炼结论发飞书。
-- **终端审批弹窗转飞书**：全局 `PreToolUse` Hook，遇到沙盒外命令/工作区外写入/高危命令时自动推飞书交互卡片，**点一下按钮（或直接回复 `y` / `ya` / `n`）即可放行、记住同类免问或拒绝**，不再傻等终端卡住。
+- **桌面 × 飞书双通道同步审批**：全局 `PreToolUse` Hook，遇到沙盒外命令/工作区外写入/高危命令时**同时弹出原生 macOS 桌面审批框 + 推送飞书交互卡片**（并支持任意本地终端 `agy-lark approve`），**任一端先点即立即放行/拒绝，另一端自动收起或同步状态**，绝不劫持本地控制权。
 - **手机/电脑飞书随时下指令**：常驻 WebSocket 桥接守护进程，关掉终端窗口也能在飞书里远程操控本机 `agy`。
 - **多项目自由切换 & 精准续聊**：自动扫描本地 Git 仓库，支持 `/projects`、`/use`、`@项目名`、**回复机器人某条消息自动续接原项目原会话**。
 - **免反复点审批**：远程执行默认免审批（支持 `/perm turbo|auto` 随时切换），仅放行你本人的飞书 `open_id` 白名单。
@@ -89,12 +89,14 @@ cd agy-lark
 | **回复机器人任意消息** | 自动精准续接**该条消息对应的项目与会话**（多项目并行不串线） |
 | **`@项目名 你的指令`** | 单次指定项目执行，不切换默认项目（例：`@my-repo 跑一下 pytest`） |
 
-### 远程审批（终端弹窗转飞书）
+### 审批控制（Mac 桌面弹窗 × 飞书卡片 × 本地 CLI 双通道）
 | 操作 / 指令 | 说明 |
 |---|---|
-| 点击卡片按钮或回复 `y` / `ya` / `n` | `y`=允许本次，`ya`=允许并将同类命令前缀加入免审批白名单，`n`=拒绝（多条待审时可写 `y A2`） |
-| `/approvals` | 查看当前待审批命令列表 |
-| `/approve [feishu\|auto\|off]` | 切换终端审批策略（`feishu`=推飞书卡片，`auto`=常规沙盒外自动放行，`off`=关闭） |
+| Mac 桌面弹窗 / 飞书卡片按钮 / 回复 `y` / `ya` / `n` | `dual`（默认）模式下桌面与飞书同时生效，任意一端先处理即放行/拒绝，另一端自动取消弹窗或更新卡片（多条待审时可写 `y A2`） |
+| `~/.agy-lark/agy-lark approve [<id>] [y\|ya\|n]` | 本地任意终端列出待审批列表，或直接批准/同类免问/拒绝（例：`agy-lark approve A1 y` / `agy-lark approve n`） |
+| `~/.agy-lark/agy-lark mode [dual\|local\|feishu\|auto\|off]` | 本地终端查看或切换审批模式 |
+| `/approvals` | 在飞书查看当前待审批命令列表 |
+| `/approve [dual\|local\|feishu\|auto\|off]` | 切换审批策略：`dual`=桌面+飞书双通道（默认），`local`=仅交回 Antigravity 本地原生确认，`feishu`=仅飞书，`auto`=常规沙盒外自动放行（高危仍走双通道），`off`=关闭 |
 | `/allowlist [clear\|rm <前缀>]` | 查看或清理「同类免问」白名单 |
 
 > 💡 **启用卡片按钮一键点击**：文字回复 `y`/`ya`/`n` 开箱即用；如果想直接点卡片上的「✅ 允许本次 / 🔓 同类免问 / ❌ 拒绝」按钮，只需在飞书开放平台应用里开启一次 **`card.action.trigger`** 回调订阅（运行 `lark-cli event consume card.action.trigger --as bot --timeout 3s` 会直接打印一键开启链接）。
@@ -138,6 +140,11 @@ cd agy-lark
 
 # 实时追踪日志
 ~/.agy-lark/agy-lark logs
+
+# 本地审批待处理命令 / 切换审批模式
+~/.agy-lark/agy-lark approve
+~/.agy-lark/agy-lark approve A1 y
+~/.agy-lark/agy-lark mode dual
 
 # 重启 / 停止 / 启动
 ~/.agy-lark/agy-lark restart

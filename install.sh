@@ -4,7 +4,13 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${AGY_LARK_HOME:-$HOME/.agy-lark}"
 HOOKS_FILE="$HOME/.gemini/config/hooks.json"
-LABEL="${AGY_LARK_LABEL:-com.agy-lark.bridge}"
+if [[ -n "${AGY_LARK_LABEL:-}" ]]; then
+  LABEL="$AGY_LARK_LABEL"
+elif [[ -f "$HOME/Library/LaunchAgents/com.boyufeng.agy-lark.plist" && ! -f "$HOME/Library/LaunchAgents/com.agy-lark.bridge.plist" ]]; then
+  LABEL="com.boyufeng.agy-lark"
+else
+  LABEL="com.agy-lark.bridge"
+fi
 OS_NAME="$(uname -s)"
 
 FORCE_CONFIG=0
@@ -101,7 +107,7 @@ cfg = {
     "agy_bin": agy_bin,
     "lark_bin": lark_bin,
     "default_perm_mode": "turbo",
-    "default_approve_mode": "feishu",
+    "default_approve_mode": "dual",
     "default_notify_mode": "tasks",
     "approval_timeout_sec": 285,
     "stop_hook_min_tool_calls": 1,
@@ -166,6 +172,12 @@ if [[ "$SKIP_SERVICE" == "1" ]]; then
 fi
 
 if [[ "$OS_NAME" == "Darwin" ]]; then
+  UID_NUM="$(id -u)"
+  for ALT_LABEL in com.boyufeng.agy-lark com.agy-lark.bridge; do
+    if [[ "$ALT_LABEL" != "$LABEL" ]]; then
+      launchctl bootout "gui/$UID_NUM/$ALT_LABEL" 2>/dev/null || true
+    fi
+  done
   PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
   echo "==> Installing macOS LaunchAgent: $PLIST"
   mkdir -p "$HOME/Library/LaunchAgents"
@@ -203,7 +215,7 @@ if [[ "$OS_NAME" == "Darwin" ]]; then
 </dict>
 </plist>
 EOF
-  "$TARGET_DIR/agy-lark" restart
+  AGY_LARK_LABEL="$LABEL" "$TARGET_DIR/agy-lark" restart
 elif [[ "$OS_NAME" == "Linux" ]]; then
   UNIT_DIR="$HOME/.config/systemd/user"
   UNIT_FILE="$UNIT_DIR/agy-lark.service"

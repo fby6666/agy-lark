@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Antigravity PreToolUse hook: routes terminal approval prompts to Feishu cards/replies."""
+"""Antigravity PreToolUse hook: dual-channel Mac desktop + Feishu + local CLI approval."""
 
 from __future__ import annotations
 
@@ -7,6 +7,9 @@ import json
 import os
 import re
 import shlex
+import shutil
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -16,6 +19,43 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 
 logger = common.setup_logger("pre_tool_hook", "pre_tool_hook.log")
+
+POLL_INTERVAL_SEC = 0.2
+
+# Static AppleScript: ALL dynamic text is read via POSIX env vars (`system attribute`)
+# so arbitrary quotes, backslashes, backticks, $, and newlines can never inject code.
+MACOS_APPROVAL_APPLESCRIPT = """set dialogTitle to system attribute "AGY_APPROVAL_TITLE"
+set dialogBody to system attribute "AGY_APPROVAL_TEXT"
+set allowAlways to system attribute "AGY_APPROVAL_ALLOW_ALWAYS"
+set timeoutSec to (system attribute "AGY_APPROVAL_TIMEOUT") as integer
+if allowAlways is "1" then
+    set btnList to {"拒绝", "同类免问", "允许本次"}
+    set defaultBtn to "允许本次"
+else
+    set btnList to {"拒绝", "允许本次"}
+    set defaultBtn to "拒绝"
+end if
+try
+    activate
+    set res to display dialog dialogBody with title dialogTitle buttons btnList default button defaultBtn cancel button "拒绝" with icon caution giving up after timeoutSec
+    if gave up of res then
+        return "GAVE_UP"
+    end if
+    set picked to button returned of res
+    if picked is "允许本次" then
+        return "APPROVE"
+    else if picked is "同类免问" then
+        return "ALWAYS"
+    else
+        return "DENY"
+    end if
+on error errMsg number errNum
+    if errNum is -128 then
+        return "DENY"
+    else
+        error errMsg number errNum
+    end if
+end try"""
 
 HARD_DANGER_PATTERNS = [
     re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b"),
@@ -144,6 +184,166 @@ def emit(obj: dict[str, Any]) -> None:
     print(json.dumps(obj, ensure_ascii=False))
 
 
+def _clean_env_text(text: str) -> str:
+    return (text or "").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def can_show_desktop_dialog() -> bool:
+    """Return True when running inside an active local macOS Aqua GUI session."""
+    if sys.platform != "darwin":
+        return False
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
+        return False
+    if not shutil.which("osascript"):
+        return False
+    try:
+        res = subprocess.run(
+            ["launchctl", "managername"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        return res.returncode == 0 and res.stdout.strip() == "Aqua"
+    except Exception:
+        return False
+
+
+def format_desktop_dialog(
+    approval_id: str,
+    project_name: str,
+    tool_name: str,
+    reason_tag: str,
+    command_preview: str,
+    cwd: str,
+    summary: str = "",
+    prefix_key: str = "",
+    allow_always: bool = True,
+) -> tuple[str, str]:
+    title = _clean_env_text(f"Antigravity 审批 #{approval_id} · {project_name}")[:100]
+
+    preview = _clean_env_text(command_preview).strip()
+    preview_lines = preview.splitlines()
+    if len(preview_lines) > 10:
+        preview = "\n".join(preview_lines[:10]) + "\n... (已截断)"
+    if len(preview) > 480:
+        preview = preview[:480] + "\n... (已截断)"
+
+    lines = [f"项目：{project_name}", f"工具：{tool_name}（{reason_tag}）"]
+    if summary:
+        lines.append(f"摘要：{_clean_env_text(summary)[:120]}")
+    if cwd:
+        lines.append(f"目录：{_clean_env_text(cwd)[:140]}")
+    lines.append("")
+    lines.append(preview or "(无命令预览)")
+    lines.append("")
+    if allow_always and prefix_key:
+        lines.append(f"同类免问前缀：{prefix_key}")
+    lines.append(f"也可在飞书卡片或终端 `agy-lark approve {approval_id} y|n` 处理。")
+    body = _clean_env_text("\n".join(lines))
+    return title, body
+
+
+def spawn_desktop_dialog(
+    *,
+    approval_id: str,
+    project_name: str,
+    tool_name: str,
+    reason_tag: str,
+    command_preview: str,
+    cwd: str,
+    summary: str = "",
+    prefix_key: str = "",
+    allow_always: bool = True,
+    timeout_sec: int = 285,
+) -> Optional[subprocess.Popen[str]]:
+    """Launch a non-blocking macOS approval dialog via osascript + env vars."""
+    title, body = format_desktop_dialog(
+        approval_id=approval_id,
+        project_name=project_name,
+        tool_name=tool_name,
+        reason_tag=reason_tag,
+        command_preview=command_preview,
+        cwd=cwd,
+        summary=summary,
+        prefix_key=prefix_key,
+        allow_always=allow_always,
+    )
+    env = common.build_env(
+        {
+            "AGY_APPROVAL_TITLE": title,
+            "AGY_APPROVAL_TEXT": body,
+            "AGY_APPROVAL_ALLOW_ALWAYS": "1" if (allow_always and prefix_key) else "0",
+            "AGY_APPROVAL_TIMEOUT": str(max(1, int(timeout_sec))),
+        }
+    )
+    try:
+        return subprocess.Popen(
+            ["osascript", "-e", MACOS_APPROVAL_APPLESCRIPT],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+    except Exception as exc:
+        logger.warning("failed spawning macOS desktop dialog for %s: %s", approval_id, exc)
+        return None
+
+
+def read_desktop_dialog_result(proc: subprocess.Popen[str]) -> Optional[str]:
+    """Read exited osascript dialog output. Returns APPROVE/ALWAYS/DENY/GAVE_UP or None on error."""
+    try:
+        stdout, stderr = proc.communicate(timeout=1)
+    except Exception as exc:
+        logger.warning("failed reading desktop dialog output: %s", exc)
+        return None
+    out = (stdout or "").strip()
+    if proc.returncode == 0 and out in ("APPROVE", "ALWAYS", "DENY", "GAVE_UP"):
+        return out
+    logger.warning(
+        "desktop dialog exited rc=%s stdout=%r stderr=%r",
+        proc.returncode,
+        out[:120],
+        (stderr or "").strip()[:200],
+    )
+    return None
+
+
+def terminate_desktop_dialog(proc: Optional[subprocess.Popen[str]]) -> None:
+    """Dismiss a still-open macOS approval dialog cleanly and close its pipes."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except Exception:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    finally:
+        for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+
+def _emit_resolution(status: str, approval_id: str, source_label: str) -> None:
+    if status == "approved":
+        emit({"decision": "allow", "reason": f"Approved via {source_label} (#{approval_id})"})
+    elif status == "always":
+        emit({"decision": "allow", "reason": f"Always-approved via {source_label} (#{approval_id})"})
+    else:
+        emit({"decision": "deny", "reason": f"Denied via {source_label} (#{approval_id})"})
+
+
 def main() -> None:
     try:
         raw_in = sys.stdin.read()
@@ -153,6 +353,14 @@ def main() -> None:
         emit({})
         return
 
+    desktop_proc: Optional[subprocess.Popen[str]] = None
+    prev_sigterm = None
+    prev_sigint = None
+
+    def _cleanup_signal(_signum: int, _frame: Any) -> None:
+        terminate_desktop_dialog(desktop_proc)
+        raise SystemExit(0)
+
     try:
         # Headless bridge runs already run with user's chosen permission mode
         if os.environ.get("AGY_LARK_BRIDGE") == "1":
@@ -160,9 +368,7 @@ def main() -> None:
             return
 
         cfg = common.load_config()
-        approve_mode = common.kv_get(
-            "approve_mode", cfg.get("default_approve_mode", "feishu")
-        ) or "feishu"
+        approve_mode = common.get_approve_mode(cfg)
         if approve_mode == "off":
             emit({})
             return
@@ -172,10 +378,15 @@ def main() -> None:
             emit({})
             return
 
+        if approve_mode == "local":
+            logger.info("local approval mode -> delegating %s to terminal", req["tool_name"])
+            emit({"decision": "ask", "reason": "Local approval mode (/approve local)"})
+            return
+
         hard_danger = bool(req["hard_danger"])
         prefix_key = req["prefix_key"]
 
-        # Mode: auto -> auto-approve non-dangerous commands without bothering Feishu or terminal
+        # Mode: auto -> auto-approve non-dangerous commands without bothering desktop or Feishu
         if approve_mode == "auto" and not hard_danger:
             logger.info("auto-approved (%s): %s", req["reason_tag"], req["command_preview"][:100])
             emit({"decision": "allow", "reason": "Auto-approved by agy-lark (/approve auto)"})
@@ -187,8 +398,13 @@ def main() -> None:
             emit({"decision": "allow", "reason": f"Approved prefix: {prefix_key}"})
             return
 
-        open_id = cfg.get("notify_open_id")
-        if not open_id:
+        open_id = (cfg.get("notify_open_id") or "").strip()
+        use_desktop = (
+            approve_mode in ("dual", "auto")
+            and bool(cfg.get("desktop_approval", True))
+            and can_show_desktop_dialog()
+        )
+        if not open_id and not use_desktop:
             emit({})
             return
 
@@ -197,6 +413,7 @@ def main() -> None:
         cwd = payload.get("cwd") or (workspace_paths[0] if workspace_paths else "")
         project_name = common.project_name_for_cwd(cfg, cwd)
         approval_id = common.next_approval_id()
+        timeout_sec = max(0.1, float(cfg.get("approval_timeout_sec", 285)))
 
         common.create_approval(
             approval_id=approval_id,
@@ -210,75 +427,154 @@ def main() -> None:
             reason_tag=req["reason_tag"],
         )
 
-        card = common.build_approval_card(
-            approval_id=approval_id,
-            project_name=project_name,
-            conv_id=conv_id,
-            tool_name=req["tool_name"],
-            reason_tag=req["reason_tag"],
-            command_preview=req["command_preview"],
-            cwd=cwd,
-            summary=req["summary"],
-            prefix_key=prefix_key,
-            allow_always=not hard_danger,
-        )
-        fallback_md = (
-            f"🔐 **[{project_name} · #{common.short_id(conv_id) or 'local'}] 需要审批 #{approval_id}**\n"
-            f"工具：`{req['tool_name']}`（{req['reason_tag']}）\n"
-            f"```bash\n{req['command_preview'][:600]}\n```\n"
-            f"回复 `y` 允许 / `ya` 同类免问 / `n` 拒绝"
-        )
+        # Install signal handlers before spawning desktop dialog so Ctrl-C / SIGTERM cleans it up
+        try:
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            prev_sigint = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGTERM, _cleanup_signal)
+            signal.signal(signal.SIGINT, _cleanup_signal)
+        except Exception:
+            prev_sigterm = None
+            prev_sigint = None
 
-        msg_id = common.send_lark_card(
-            cfg, open_id, card, fallback_md=fallback_md, timeout=12, logger=logger
-        )
-        if not msg_id:
-            logger.warning("failed sending approval card %s; falling back to terminal", approval_id)
+        if use_desktop:
+            desktop_proc = spawn_desktop_dialog(
+                approval_id=approval_id,
+                project_name=project_name,
+                tool_name=req["tool_name"],
+                reason_tag=req["reason_tag"],
+                command_preview=req["command_preview"],
+                cwd=cwd,
+                summary=req["summary"],
+                prefix_key=prefix_key,
+                allow_always=not hard_danger,
+                timeout_sec=timeout_sec,
+            )
+
+        msg_id: Optional[str] = None
+        if open_id:
+            card = common.build_approval_card(
+                approval_id=approval_id,
+                project_name=project_name,
+                conv_id=conv_id,
+                tool_name=req["tool_name"],
+                reason_tag=req["reason_tag"],
+                command_preview=req["command_preview"],
+                cwd=cwd,
+                summary=req["summary"],
+                prefix_key=prefix_key,
+                allow_always=not hard_danger,
+                dual_channel=desktop_proc is not None,
+            )
+            fallback_md = (
+                f"🔐 **[{project_name} · #{common.short_id(conv_id) or 'local'}] 需要审批 #{approval_id}**\n"
+                f"工具：`{req['tool_name']}`（{req['reason_tag']}）\n"
+                f"```bash\n{req['command_preview'][:600]}\n```\n"
+                f"回复 `y` 允许 / `ya` 同类免问 / `n` 拒绝"
+            )
+            msg_id = common.send_lark_card(
+                cfg, open_id, card, fallback_md=fallback_md, timeout=12, logger=logger
+            )
+            if msg_id:
+                common.set_approval_message_id(approval_id, msg_id)
+
+        if not msg_id and desktop_proc is None:
+            logger.warning("no approval channel available for %s; falling back to terminal", approval_id)
             common.resolve_approval(approval_id, "expired", "send_failed")
             emit({"decision": "ask", "reason": "Failed to send Feishu approval; use terminal"})
             return
 
-        common.set_approval_message_id(approval_id, msg_id)
         logger.info(
-            "waiting Feishu approval id=%s msg_id=%s tool=%s cmd=%s",
+            "waiting approval id=%s mode=%s desktop=%s msg_id=%s tool=%s cmd=%s",
             approval_id,
-            msg_id,
+            approve_mode,
+            desktop_proc is not None,
+            msg_id or "-",
             req["tool_name"],
             req["command_preview"][:100],
         )
 
-        timeout_sec = int(cfg.get("approval_timeout_sec", 285))
         deadline = time.time() + timeout_sec
         while time.time() < deadline:
+            # 1. Check if macOS desktop dialog finished first
+            if desktop_proc is not None and desktop_proc.poll() is not None:
+                res = read_desktop_dialog_result(desktop_proc)
+                desktop_proc = None
+                if res in ("APPROVE", "ALWAYS", "DENY"):
+                    op = {"APPROVE": "approve", "ALWAYS": "always", "DENY": "deny"}[res]
+                    won, updated_row, _ = common.apply_approval_decision(
+                        approval_id, op, decided_by="local_desktop"
+                    )
+                    if won and updated_row:
+                        logger.info(
+                            "approval %s -> %s (local desktop)", approval_id, updated_row["status"]
+                        )
+                        common.sync_resolved_approval_to_feishu(
+                            cfg, updated_row, timeout=6, logger=logger
+                        )
+                        _emit_resolution(updated_row["status"], approval_id, "local desktop")
+                        return
+                elif not msg_id:
+                    reason_code = "timeout" if res == "GAVE_UP" else "desktop_failed"
+                    common.resolve_approval(approval_id, "expired", reason_code)
+                    logger.info(
+                        "approval %s desktop ended (%s) with no Feishu channel; falling back to terminal",
+                        approval_id,
+                        reason_code,
+                    )
+                    emit(
+                        {
+                            "decision": "ask",
+                            "reason": f"Desktop approval #{approval_id} unavailable; use terminal",
+                        }
+                    )
+                    return
+
+            # 2. Check if Feishu or local CLI resolved the approval in state.db
             row = common.get_approval(approval_id)
             if not row:
                 break
             st = row["status"]
-            if st == "approved":
-                logger.info("approval %s -> approved", approval_id)
-                emit({"decision": "allow", "reason": f"Approved via Feishu (#{approval_id})"})
+            if st in ("approved", "always", "denied"):
+                terminate_desktop_dialog(desktop_proc)
+                desktop_proc = None
+                decided_by = row.get("decided_by") or ""
+                if decided_by == "local_desktop":
+                    src = "local desktop"
+                elif decided_by == "local_cli":
+                    src = "local CLI"
+                else:
+                    src = "Feishu"
+                logger.info("approval %s -> %s (%s)", approval_id, st, src)
+                _emit_resolution(st, approval_id, src)
                 return
-            if st == "always":
-                logger.info("approval %s -> always (%s)", approval_id, prefix_key)
-                emit(
-                    {
-                        "decision": "allow",
-                        "reason": f"Always-approved via Feishu (#{approval_id})",
-                    }
-                )
-                return
-            if st == "denied":
-                logger.info("approval %s -> denied", approval_id)
-                emit({"decision": "deny", "reason": f"Denied via Feishu (#{approval_id})"})
-                return
-            time.sleep(0.4)
 
-        common.resolve_approval(approval_id, "expired", "timeout")
+            time.sleep(POLL_INTERVAL_SEC)
+
+        terminate_desktop_dialog(desktop_proc)
+        desktop_proc = None
+        if common.resolve_approval(approval_id, "expired", "timeout"):
+            expired_row = common.get_approval(approval_id)
+            if expired_row:
+                common.sync_resolved_approval_to_feishu(
+                    cfg, expired_row, reply_fallback=False, timeout=5, logger=logger
+                )
         logger.info("approval %s timed out after %ds; falling back to terminal", approval_id, timeout_sec)
-        emit({"decision": "ask", "reason": f"Feishu approval #{approval_id} timed out"})
+        emit({"decision": "ask", "reason": f"Approval #{approval_id} timed out"})
+    except SystemExit:
+        raise
     except Exception as exc:
         logger.exception("pre_tool_hook error: %s", exc)
         emit({})
+    finally:
+        terminate_desktop_dialog(desktop_proc)
+        try:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

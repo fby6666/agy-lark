@@ -27,11 +27,11 @@ HELP_TEXT = """**Antigravity 飞书操控指令**
 • 回复机器人任意消息：自动续接该消息对应的项目与会话
 • `@项目名 你的指令`：单次指定项目执行（例：`@my-project 看下 git status`）
 
-**远程审批（终端弹窗转飞书）**
-• 收到审批卡片后：直接点按钮，或回复 `y`（允许本次）/ `ya`（同类免问）/ `n`（拒绝）
+**双通道审批（Mac 桌面弹窗 + 飞书卡片）**
+• 收到审批卡片后：直接点按钮，或回复 `y`（允许本次）/ `ya`（同类免问）/ `n`（拒绝）；也可直接在 Mac 桌面弹窗或终端 `agy-lark approve` 处理
 • 多条待审批时可指定编号：`y A2` / `ya A2` / `n A2`
 • `/approvals`：查看当前待审批列表
-• `/approve [feishu|auto|off]`：切换终端审批策略（`feishu`=飞书审批，`auto`=常规沙盒外自动放行，`off`=关闭）
+• `/approve [dual|local|feishu|auto|off]`：切换审批策略（`dual`=Mac 桌面+飞书双通道，`local`=仅本地原生确认，`feishu`=仅飞书，`auto`=常规自动放行，`off`=关闭）
 • `/allowlist [clear|rm <前缀>]`：查看或清理「同类免问」白名单
 
 **多项目切换**
@@ -87,7 +87,7 @@ class Bridge:
         return common.kv_get("perm_mode", self.cfg.get("default_perm_mode", "turbo")) or "turbo"
 
     def _approve_mode(self) -> str:
-        return common.kv_get("approve_mode", self.cfg.get("default_approve_mode", "feishu")) or "feishu"
+        return common.get_approve_mode(self.cfg)
 
     def _notify_mode(self) -> str:
         return common.kv_get("notify_mode", self.cfg.get("default_notify_mode", "tasks")) or "tasks"
@@ -108,33 +108,7 @@ class Bridge:
         op: str,
         decided_by: str,
     ) -> tuple[bool, Optional[dict[str, Any]], str]:
-        row = common.get_approval(approval_id)
-        if not row:
-            return False, None, f"未找到审批编号 `#{approval_id}`。"
-        if row["status"] != "pending":
-            return False, row, f"审批 `#{row['approval_id']}` 已处理过（状态：`{row['status']}`）。"
-
-        if op == "approve":
-            status = "approved"
-            msg = f"✅ 已批准 `#{row['approval_id']}`（{row['project_name']}）"
-        elif op == "always":
-            prefix_key = row.get("prefix_key") or ""
-            if prefix_key:
-                common.add_approved_prefix(prefix_key)
-                status = "always"
-                msg = f"🔓 已批准 `#{row['approval_id']}`，并将 `{prefix_key}` 加入同类免审批白名单"
-            else:
-                status = "approved"
-                msg = f"✅ 已批准 `#{row['approval_id']}`（高危命令不加入白名单，仅放行本次）"
-        else:
-            status = "denied"
-            msg = f"❌ 已拒绝 `#{row['approval_id']}`（{row['project_name']}）"
-
-        ok = common.resolve_approval(row["approval_id"], status, decided_by=decided_by)
-        if not ok:
-            return False, row, f"审批 `#{row['approval_id']}` 已被其他操作处理。"
-        updated_row = common.get_approval(row["approval_id"]) or row
-        return True, updated_row, msg
+        return common.apply_approval_decision(approval_id, op, decided_by=decided_by)
 
     def _try_handle_approval_text(self, event: dict[str, Any], text: str, msg_id: str, open_id: str) -> bool:
         tokens = text.strip().split()
@@ -177,9 +151,13 @@ class Bridge:
                     return False
                 target_approval = pending[0]
 
-        _, _, feedback = self._apply_approval_decision(
+        ok, updated_row, feedback = self._apply_approval_decision(
             target_approval["approval_id"], op, decided_by=open_id
         )
+        if ok and updated_row:
+            common.sync_resolved_approval_to_feishu(
+                self.cfg, updated_row, reply_fallback=False, timeout=6, logger=logger
+            )
         self._reply(msg_id, feedback, open_id)
         return True
 
@@ -227,6 +205,7 @@ class Bridge:
                 summary=row["summary"],
                 resolved_status=row["status"],
                 prefix_key=row["prefix_key"],
+                decided_by=row.get("decided_by") or "",
             )
             common.update_lark_card_by_token(cfg, token, new_card, timeout=12, logger=logger)
 
@@ -259,20 +238,23 @@ class Bridge:
             return True
 
         if cmd == "/approve":
-            if arg1.lower() in ("feishu", "auto", "off"):
-                common.kv_set("approve_mode", arg1.lower())
+            normalized = common.normalize_approve_mode(arg1)
+            if normalized:
+                common.kv_set("approve_mode", normalized)
                 descs = {
-                    "feishu": "终端遇到沙盒外/工作区外/高危命令时推飞书卡片审批",
-                    "auto": "常规沙盒外命令自动放行（高危命令仍走飞书审批）",
-                    "off": "关闭飞书审批拦截，全部交回本地终端处理",
+                    "dual": "Mac 桌面弹窗 + 飞书卡片同步审批，任意一端先点即生效",
+                    "local": "直接交由 Antigravity 本地原生终端/编辑器确认，不推飞书",
+                    "feishu": "仅推飞书卡片与本地 CLI 审批，不弹 Mac 桌面弹窗",
+                    "auto": "常规沙盒外命令自动放行（高危命令仍走双通道审批）",
+                    "off": "关闭 agy-lark 审批拦截，全部交回 Antigravity 默认处理",
                 }
                 self._reply(
-                    msg_id, f"✅ 终端审批模式已切换为 **{arg1.lower()}**（{descs[arg1.lower()]}）", open_id
+                    msg_id, f"✅ 终端审批模式已切换为 **{normalized}**（{descs[normalized]}）", open_id
                 )
             else:
                 self._reply(
                     msg_id,
-                    f"当前终端审批模式：`{self._approve_mode()}`\n可选：`/approve feishu` | `/approve auto` | `/approve off`",
+                    f"当前终端审批模式：`{self._approve_mode()}`\n可选：`/approve dual` | `/approve local` | `/approve feishu` | `/approve auto` | `/approve off`",
                     open_id,
                 )
             return True
