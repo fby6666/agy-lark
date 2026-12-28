@@ -1172,3 +1172,237 @@ def cli_approve_mode(args: list[str], cfg: Optional[dict[str, Any]] = None) -> t
         return 2, f"无效审批模式: {args[0]}\n可选: dual | local | feishu | auto | off"
     kv_set("approve_mode", normalized)
     return 0, f"✅ 审批模式已切换为: {normalized}"
+
+
+# ---------- Pinned session & instant read-only /peek helpers ----------
+
+
+def get_pinned_conv_id() -> str:
+    return (kv_get("pinned_conv_id", "") or "").strip()
+
+
+def set_pinned_conv_id(conv_id: str) -> None:
+    kv_set("pinned_conv_id", (conv_id or "").strip())
+
+
+def _default_brain_roots() -> list[Path]:
+    home = Path.home()
+    return [
+        home / ".gemini" / "antigravity-cli" / "brain",
+        home / ".gemini" / "antigravity" / "brain",
+        home / ".gemini" / "antigravity-ide" / "brain",
+    ]
+
+
+def find_conv_id_in_brain(prefix: str, brain_roots: Optional[list[Path]] = None) -> Optional[str]:
+    pref = (prefix or "").strip().lstrip("#").lower()
+    if not pref:
+        return None
+    matches: list[tuple[float, str]] = []
+    for root in brain_roots or _default_brain_roots():
+        if not root.is_dir():
+            continue
+        try:
+            for child in root.iterdir():
+                if child.is_dir() and child.name.lower().startswith(pref):
+                    tp = child / ".system_generated" / "logs" / "transcript.jsonl"
+                    mtime = tp.stat().st_mtime if tp.is_file() else child.stat().st_mtime
+                    matches.append((mtime, child.name))
+        except OSError:
+            continue
+    if not matches:
+        return None
+    matches.sort(reverse=True)
+    return matches[0][1]
+
+
+def find_transcript_path(conv_id: str, brain_roots: Optional[list[Path]] = None) -> Optional[Path]:
+    cid = (conv_id or "").strip()
+    if not cid:
+        return None
+    for root in brain_roots or _default_brain_roots():
+        tp = root / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if tp.is_file():
+            return tp
+    return None
+
+
+def _parse_iso_ts(ts: str) -> Optional[float]:
+    if not ts:
+        return None
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def _extract_user_req_text(raw: str) -> str:
+    if not raw:
+        return ""
+    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw, re.DOTALL)
+    text = m.group(1) if m else raw
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _format_tool_call_brief(tc: dict[str, Any]) -> str:
+    name = str(tc.get("name") or "tool")
+    args = tc.get("args") or {}
+    if isinstance(args, dict):
+        summary = str(args.get("toolSummary") or "").strip().strip('"')
+        cmd = str(args.get("CommandLine") or "").strip().strip('"')
+        path = str(args.get("Path") or "").strip().strip('"')
+        role = str(args.get("Role") or "").strip().strip('"')
+        detail = summary or (cmd[:70] if cmd else "") or (Path(path).name if path else "") or role
+        if detail:
+            return f"`{name}`: {detail}"
+    return f"`{name}`"
+
+
+def peek_conversation(
+    conv_id: str,
+    brain_roots: Optional[list[Path]] = None,
+    max_tail_bytes: int = 512 * 1024,
+) -> dict[str, Any]:
+    """Read-only fast inspection of a conversation's local transcript.jsonl (no agy --resume, no lock)."""
+    result: dict[str, Any] = {
+        "found": False,
+        "conv_id": conv_id,
+        "transcript_path": "",
+        "state": "empty",
+        "last_user_prompt": "",
+        "tool_calls_count": 0,
+        "active_tools": [],
+        "recent_actions": [],
+        "last_reply": "",
+        "last_thinking": "",
+        "last_activity_age_sec": None,
+    }
+    tp = find_transcript_path(conv_id, brain_roots=brain_roots)
+    if not tp:
+        return result
+
+    result["found"] = True
+    result["transcript_path"] = str(tp)
+
+    try:
+        size = tp.stat().st_size
+        with tp.open("rb") as f:
+            if size > max_tail_bytes:
+                f.seek(size - max_tail_bytes)
+                raw_bytes = f.read()
+                nl = raw_bytes.find(b"\n")
+                if nl >= 0:
+                    raw_bytes = raw_bytes[nl + 1 :]
+            else:
+                raw_bytes = f.read()
+        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return result
+
+    steps: list[dict[str, Any]] = []
+    for ln in lines:
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                steps.append(obj)
+        except json.JSONDecodeError:
+            continue
+
+    if not steps:
+        return result
+
+    last_ts = _parse_iso_ts(str(steps[-1].get("created_at") or ""))
+    try:
+        mtime = tp.stat().st_mtime
+        ref_ts = max(last_ts or 0.0, mtime)
+        result["last_activity_age_sec"] = max(0.0, time.time() - ref_ts)
+    except OSError:
+        if last_ts is not None:
+            result["last_activity_age_sec"] = max(0.0, time.time() - last_ts)
+
+    last_user_idx = -1
+    for i in range(len(steps) - 1, -1, -1):
+        if steps[i].get("type") == "USER_INPUT":
+            last_user_idx = i
+            break
+
+    turn_steps = steps[last_user_idx:] if last_user_idx >= 0 else steps
+    if last_user_idx >= 0:
+        result["last_user_prompt"] = _extract_user_req_text(str(turn_steps[0].get("content") or ""))
+
+    tool_calls_count = 0
+    recent_actions: list[str] = []
+    last_reply = ""
+    last_thinking = ""
+    last_planner_idx = -1
+    last_planner_tcs: list[dict[str, Any]] = []
+
+    for idx, step in enumerate(turn_steps):
+        if step.get("type") == "PLANNER_RESPONSE":
+            last_planner_idx = idx
+            tcs = step.get("tool_calls") or []
+            last_planner_tcs = tcs if isinstance(tcs, list) else []
+            tool_calls_count += len(last_planner_tcs)
+            ts_str = ""
+            parsed_ts = _parse_iso_ts(str(step.get("created_at") or ""))
+            if parsed_ts is not None:
+                ts_str = time.strftime("%H:%M:%S", time.localtime(parsed_ts))
+            for tc in last_planner_tcs:
+                if isinstance(tc, dict):
+                    prefix_t = f"[{ts_str}] " if ts_str else ""
+                    recent_actions.append(prefix_t + _format_tool_call_brief(tc))
+            content = str(step.get("content") or "").strip()
+            if content:
+                last_reply = content
+            thinking = str(step.get("thinking") or "").strip()
+            if thinking:
+                last_thinking = thinking
+
+    # Fallback: if current turn has no reply yet, check prior steps for context
+    if not last_reply:
+        for step in reversed(steps):
+            if step.get("type") == "PLANNER_RESPONSE":
+                c = str(step.get("content") or "").strip()
+                if c:
+                    last_reply = c
+                    break
+
+    # Determine live execution state
+    after_last_planner = turn_steps[last_planner_idx + 1 :] if last_planner_idx >= 0 else []
+    pending_tool_results = max(0, len(last_planner_tcs) - len(after_last_planner))
+    any_unfinished_generic = any(
+        s.get("type") == "GENERIC" and str(s.get("status") or "").upper() not in ("DONE", "ERROR")
+        for s in after_last_planner
+    )
+
+    if last_planner_tcs and (pending_tool_results > 0 or any_unfinished_generic):
+        result["state"] = "running_tool"
+        result["active_tools"] = [_format_tool_call_brief(tc) for tc in last_planner_tcs if isinstance(tc, dict)]
+    elif last_planner_idx == -1 or (last_planner_tcs and not str(turn_steps[last_planner_idx].get("content") or "").strip()):
+        result["state"] = "waiting_model"
+    else:
+        result["state"] = "idle_replied"
+
+    result["tool_calls_count"] = tool_calls_count
+    result["recent_actions"] = recent_actions[-5:]
+    result["last_reply"] = last_reply
+    result["last_thinking"] = last_thinking
+    return result
+
+
+def fmt_age(seconds: Optional[float]) -> str:
+    if seconds is None:
+        return "未知"
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s 前"
+    mins, rem = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m{rem:02d}s 前"
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}h{mins:02d}m 前"

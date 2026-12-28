@@ -139,6 +139,13 @@ def main() -> None:
             return
 
         conv_id = payload.get("conversationId", "")
+        root_conv_id = payload.get("rootConversationId", "")
+        # Skip subagent stop notifications so background subagents don't spam Feishu or hijack focus
+        if root_conv_id and conv_id and conv_id != root_conv_id:
+            logger.info("skip subagent notify conv=%s root=%s", common.short_id(conv_id), common.short_id(root_conv_id))
+            print("{}")
+            return
+
         workspace_paths = payload.get("workspacePaths") or []
         cwd = payload.get("cwd") or (workspace_paths[0] if workspace_paths else "")
         project_name = common.project_name_for_cwd(cfg, cwd)
@@ -211,11 +218,20 @@ def main() -> None:
             sent_msg_id = common.send_lark_dm(cfg, open_id, full_md, timeout=12, logger=logger)
             if sent_msg_id and conv_id:
                 common.record_message_map(sent_msg_id, conv_id, project_name, cwd)
-                common.kv_set("active_project", project_name)
-                common.kv_set("active_cwd", cwd)
-                common.kv_set("active_conv_id", conv_id)
+                pinned = common.get_pinned_conv_id()
+                cur_active = common.kv_get("active_conv_id", "") or ""
+                # Only initialize active focus if no session is pinned and active_conv_id is unset;
+                # otherwise preserve the user's chosen/pinned target so multi-window reports never hijack focus.
+                if not pinned and not cur_active:
+                    common.kv_set("active_project", project_name)
+                    common.kv_set("active_cwd", cwd)
+                    common.kv_set("active_conv_id", conv_id)
                 logger.info(
-                    "sent report conv=%s project=%s msg_id=%s", sid, project_name, sent_msg_id
+                    "sent report conv=%s project=%s msg_id=%s pinned=%s",
+                    sid,
+                    project_name,
+                    sent_msg_id,
+                    common.short_id(pinned) if pinned else "-",
                 )
     except Exception as exc:
         logger.exception("stop_hook error: %s", exc)

@@ -251,6 +251,61 @@ class AgyLarkTests(unittest.TestCase):
         ok, _, _ = b._apply_approval_decision(aid, "deny", "ou_test_user")
         self.assertFalse(ok)
 
+    def test_peek_pin_and_per_session_locks(self) -> None:
+        # Prepare a mock brain transcript
+        brain_root = self.home / "brain"
+        cid1 = "45649228-a6ff-4f9f-a41e-4e70b274831a"
+        tdir = brain_root / cid1 / ".system_generated" / "logs"
+        tdir.mkdir(parents=True)
+        tp = tdir / "transcript.jsonl"
+        lines = [
+            {
+                "type": "USER_INPUT",
+                "created_at": "2026-12-28T10:00:00Z",
+                "content": "<USER_REQUEST>\nRun oracle fast-lane sweep\n</USER_REQUEST>",
+            },
+            {
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-28T10:00:05Z",
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {"toolSummary": "\"Check remote GPU jobs\""},
+                    }
+                ],
+                "thinking": "Checking live jobs on remote box.",
+            },
+        ]
+        tp.write_text("\n".join(json.dumps(x) for x in lines), encoding="utf-8")
+
+        # Peek while tool call is still in flight
+        info = self.common.peek_conversation(cid1, brain_roots=[brain_root])
+        self.assertTrue(info["found"])
+        self.assertEqual(info["state"], "running_tool")
+        self.assertEqual(info["tool_calls_count"], 1)
+        self.assertEqual(info["last_user_prompt"], "Run oracle fast-lane sweep")
+        self.assertTrue(any("Check remote GPU jobs" in a for a in info["recent_actions"]))
+
+        # Prefix lookup in brain directory
+        found_cid = self.common.find_conv_id_in_brain("456492", brain_roots=[brain_root])
+        self.assertEqual(found_cid, cid1)
+
+        # Pinning overrides drifting active_conv_id in routing
+        cid2 = "f4b0753e-1111-2222-3333-444455556666"
+        self.common.record_conversation(cid1, "alpha", str(self.repo_a.resolve()), "main work", "")
+        self.common.record_conversation(cid2, "alpha", str(self.repo_a.resolve()), "side chat", "")
+        self.common.kv_set("active_conv_id", cid2)
+        self.common.set_pinned_conv_id(cid1)
+
+        b = self.bridge.Bridge()
+        _, routed_cid, _, _ = b._route_message({}, "how is progress?")
+        self.assertEqual(routed_cid, cid1)
+
+        # Per-session locks are independent for different conversations in the same project
+        l1 = b._lock_for_session(cid1, str(self.repo_a.resolve()))
+        l2 = b._lock_for_session(cid2, str(self.repo_a.resolve()))
+        self.assertIsNot(l1, l2)
+
 
 if __name__ == "__main__":
     unittest.main()
