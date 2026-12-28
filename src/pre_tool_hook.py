@@ -22,40 +22,44 @@ logger = common.setup_logger("pre_tool_hook", "pre_tool_hook.log")
 
 POLL_INTERVAL_SEC = 0.2
 
-# Static AppleScript: ALL dynamic text is read via POSIX env vars (`system attribute`)
-# so arbitrary quotes, backslashes, backticks, $, and newlines can never inject code.
-MACOS_APPROVAL_APPLESCRIPT = """set dialogTitle to system attribute "AGY_APPROVAL_TITLE"
-set dialogBody to system attribute "AGY_APPROVAL_TEXT"
-set allowAlways to system attribute "AGY_APPROVAL_ALLOW_ALWAYS"
-set timeoutSec to (system attribute "AGY_APPROVAL_TIMEOUT") as integer
-if allowAlways is "1" then
-    set btnList to {"拒绝", "同类免问", "允许本次"}
-    set defaultBtn to "允许本次"
-else
-    set btnList to {"拒绝", "允许本次"}
-    set defaultBtn to "拒绝"
-end if
-try
-    activate
-    set res to display dialog dialogBody with title dialogTitle buttons btnList default button defaultBtn cancel button "拒绝" with icon caution giving up after timeoutSec
-    if gave up of res then
-        return "GAVE_UP"
-    end if
-    set picked to button returned of res
-    if picked is "允许本次" then
-        return "APPROVE"
-    else if picked is "同类免问" then
-        return "ALWAYS"
+# Static AppleScript: ALL dynamic text is passed via `on run argv` command-line arguments
+# (after `--`), which macOS `osascript` decodes as native UTF-8 (unlike `system attribute`,
+# which uses legacy MacRoman/non-UTF-8 encoding and garbles CJK text) while keeping
+# quotes, backslashes, backticks, $, and newlines 100% safe from code injection.
+MACOS_APPROVAL_APPLESCRIPT = """on run argv
+    set dialogTitle to item 1 of argv
+    set dialogBody to item 2 of argv
+    set allowAlways to item 3 of argv
+    set timeoutSec to (item 4 of argv) as integer
+    if allowAlways is "1" then
+        set btnList to {"拒绝", "同类免问", "允许本次"}
+        set defaultBtn to "允许本次"
     else
-        return "DENY"
+        set btnList to {"拒绝", "允许本次"}
+        set defaultBtn to "拒绝"
     end if
-on error errMsg number errNum
-    if errNum is -128 then
-        return "DENY"
-    else
-        error errMsg number errNum
-    end if
-end try"""
+    try
+        activate
+        set res to display dialog dialogBody with title dialogTitle buttons btnList default button defaultBtn cancel button "拒绝" with icon caution giving up after timeoutSec
+        if gave up of res then
+            return "GAVE_UP"
+        end if
+        set picked to button returned of res
+        if picked is "允许本次" then
+            return "APPROVE"
+        else if picked is "同类免问" then
+            return "ALWAYS"
+        else
+            return "DENY"
+        end if
+    on error errMsg number errNum
+        if errNum is -128 then
+            return "DENY"
+        else
+            error errMsg number errNum
+        end if
+    end try
+end run"""
 
 HARD_DANGER_PATTERNS = [
     re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b"),
@@ -256,7 +260,7 @@ def spawn_desktop_dialog(
     allow_always: bool = True,
     timeout_sec: int = 285,
 ) -> Optional[subprocess.Popen[str]]:
-    """Launch a non-blocking macOS approval dialog via osascript + env vars."""
+    """Launch a non-blocking macOS approval dialog via osascript `on run argv` (UTF-8 & injection safe)."""
     title, body = format_desktop_dialog(
         approval_id=approval_id,
         project_name=project_name,
@@ -268,22 +272,25 @@ def spawn_desktop_dialog(
         prefix_key=prefix_key,
         allow_always=allow_always,
     )
-    env = common.build_env(
-        {
-            "AGY_APPROVAL_TITLE": title,
-            "AGY_APPROVAL_TEXT": body,
-            "AGY_APPROVAL_ALLOW_ALWAYS": "1" if (allow_always and prefix_key) else "0",
-            "AGY_APPROVAL_TIMEOUT": str(max(1, int(timeout_sec))),
-        }
-    )
+    allow_always_str = "1" if (allow_always and prefix_key) else "0"
+    timeout_str = str(max(1, int(timeout_sec)))
     try:
         return subprocess.Popen(
-            ["osascript", "-e", MACOS_APPROVAL_APPLESCRIPT],
+            [
+                "osascript",
+                "-e",
+                MACOS_APPROVAL_APPLESCRIPT,
+                "--",
+                title,
+                body,
+                allow_always_str,
+                timeout_str,
+            ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env=env,
+            env=common.build_env(),
         )
     except Exception as exc:
         logger.warning("failed spawning macOS desktop dialog for %s: %s", approval_id, exc)

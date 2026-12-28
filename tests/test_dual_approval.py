@@ -390,12 +390,15 @@ class DualChannelApprovalTests(unittest.TestCase):
         self.assertLess(elapsed, 1.0, "should not wait for full timeout when both channels failed")
 
     def test_applescript_injection_safety_via_env_vars(self) -> None:
-        # Static AppleScript must read env vars via `system attribute`, never interpolate commands
+        # Static AppleScript must read `on run argv` positional args (UTF-8 & injection safe),
+        # never interpolate commands or use legacy `system attribute` (which garbles CJK text).
         script = self.pre_tool_hook.MACOS_APPROVAL_APPLESCRIPT
-        self.assertIn('system attribute "AGY_APPROVAL_TITLE"', script)
-        self.assertIn('system attribute "AGY_APPROVAL_TEXT"', script)
-        self.assertIn('system attribute "AGY_APPROVAL_ALLOW_ALWAYS"', script)
-        self.assertIn('system attribute "AGY_APPROVAL_TIMEOUT"', script)
+        self.assertIn("on run argv", script)
+        self.assertIn("item 1 of argv", script)
+        self.assertIn("item 2 of argv", script)
+        self.assertIn("item 3 of argv", script)
+        self.assertIn("item 4 of argv", script)
+        self.assertNotIn("system attribute", script)
 
         nasty_cmd = (
             'rm -rf "/tmp/a \\"b\\"" && echo \'$(whoami)\' `id` $HOME \\\\ \n'
@@ -423,15 +426,18 @@ class DualChannelApprovalTests(unittest.TestCase):
             )
 
         self.assertIsNotNone(proc)
-        # Command line passed to osascript MUST be exact static script, containing ZERO command text
-        self.assertEqual(captured["cmd"], ["osascript", "-e", script])
+        # Static script passed via `-e` must contain ZERO dynamic command text;
+        # dynamic UTF-8 text is passed safely as `on run argv` args after `--`.
+        self.assertEqual(captured["cmd"][:4], ["osascript", "-e", script, "--"])
         self.assertNotIn("pwned", captured["cmd"][2])
-        # Dynamic text lives exclusively in sanitized env vars with no NUL bytes
-        self.assertNotIn("\x00", captured["env"]["AGY_APPROVAL_TEXT"])
-        self.assertNotIn("\x00", captured["env"]["AGY_APPROVAL_TITLE"])
-        self.assertIn("do shell script", captured["env"]["AGY_APPROVAL_TEXT"])
-        self.assertEqual(captured["env"]["AGY_APPROVAL_ALLOW_ALWAYS"], "0")
-        self.assertEqual(captured["env"]["AGY_APPROVAL_TIMEOUT"], "285")
+        self.assertEqual(len(captured["cmd"]), 8)
+        arg_title, arg_body, arg_allow, arg_timeout = captured["cmd"][4:8]
+        self.assertNotIn("\x00", arg_title)
+        self.assertNotIn("\x00", arg_body)
+        self.assertIn("审批", arg_title)
+        self.assertIn("do shell script", arg_body)
+        self.assertEqual(arg_allow, "0")
+        self.assertEqual(arg_timeout, "285")
 
         # On macOS, verify the static AppleScript compiles cleanly with osacompile
         if sys.platform == "darwin" and shutil.which("osacompile"):
