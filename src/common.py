@@ -3,14 +3,20 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import struct
 import subprocess
+import sys
 import threading
 import time
+import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -24,6 +30,10 @@ DEFAULT_PATH_ENV = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sb
 
 def ensure_dirs() -> None:
     BASE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(BASE_DIR, 0o700)
+    except OSError:
+        pass
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -42,8 +52,11 @@ def setup_logger(name: str, filename: str) -> logging.Logger:
     return logger
 
 
-def build_env(extra: Optional[dict[str, str]] = None) -> dict[str, str]:
+def build_env(extra: Optional[dict[str, str]] = None, strip_proxy: bool = False) -> dict[str, str]:
     env = os.environ.copy()
+    if strip_proxy:
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            env.pop(k, None)
     cur_path = env.get("PATH", "")
     parts = [p for p in DEFAULT_PATH_ENV.split(":") if p not in cur_path.split(":")]
     env["PATH"] = ":".join(parts + ([cur_path] if cur_path else []))
@@ -65,6 +78,10 @@ def save_config(cfg: dict[str, Any]) -> None:
     with tmp.open("w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
         f.write("\n")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     tmp.replace(CONFIG_PATH)
 
 
@@ -125,6 +142,16 @@ CREATE TABLE IF NOT EXISTS approved_prefixes (
     prefix_key TEXT PRIMARY KEY,
     created_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS live_endpoints (
+    conv_id TEXT PRIMARY KEY,
+    ls_address TEXT NOT NULL,
+    csrf_token TEXT NOT NULL,
+    agentapi_bin TEXT DEFAULT '',
+    cwd TEXT DEFAULT '',
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_live_ep_updated ON live_endpoints(updated_at DESC);
 """
 
 
@@ -140,6 +167,13 @@ def _ensure_db_initialized(db_key: str) -> None:
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.executescript(_SCHEMA_SQL)
                 conn.commit()
+                for suffix in ("", "-wal", "-shm"):
+                    p = db_key + suffix
+                    if os.path.exists(p):
+                        try:
+                            os.chmod(p, 0o600)
+                        except OSError:
+                            pass
                 _INITIALIZED_DBS.add(db_key)
                 return
             except sqlite3.OperationalError as exc:
@@ -273,19 +307,19 @@ def normalize_approve_mode(raw: Optional[str]) -> Optional[str]:
 def get_approve_mode(cfg: dict[str, Any]) -> str:
     """Resolve effective approval mode.
 
-    When no explicit kv override is saved, default_approve_mode of 'dual',
-    legacy 'feishu', or unset resolves to 'dual' (simultaneous desktop + Feishu).
-    Explicit '/approve feishu' (stored in kv) or config 'feishu_only' stays Feishu-only.
+    Default is 'auto' (auto-approve routine BypassSandbox / non-sensitive writes,
+    while still gating genuine hard-danger commands & sensitive files via dual channel).
+    Explicit kv override or explicit config values ('dual', 'feishu_only', 'local', 'off') are honored.
     """
     explicit = normalize_approve_mode(kv_get("approve_mode"))
     if explicit:
         return explicit
-    raw_default = (cfg.get("default_approve_mode") or "dual").strip().lower()
+    raw_default = (cfg.get("default_approve_mode") or "auto").strip().lower()
     if raw_default == "feishu_only":
         return "feishu"
-    if raw_default in ("", "dual", "feishu"):
+    if raw_default == "feishu":
         return "dual"
-    return normalize_approve_mode(raw_default) or "dual"
+    return normalize_approve_mode(raw_default) or "auto"
 
 
 def next_approval_id() -> str:
@@ -810,7 +844,7 @@ def send_lark_dm(
         text=True,
         capture_output=True,
         timeout=timeout,
-        env=build_env(),
+        env=build_env(strip_proxy=True),
     )
     if res.returncode == 0:
         return _parse_lark_message_id(res.stdout)
@@ -834,7 +868,7 @@ def send_lark_dm(
         text=True,
         capture_output=True,
         timeout=timeout,
-        env=build_env(),
+        env=build_env(strip_proxy=True),
     )
     if res2.returncode == 0:
         return _parse_lark_message_id(res2.stdout)
@@ -871,7 +905,7 @@ def send_lark_card(
         text=True,
         capture_output=True,
         timeout=timeout,
-        env=build_env(),
+        env=build_env(strip_proxy=True),
     )
     if res.returncode == 0:
         return _parse_lark_message_id(res.stdout)
@@ -942,7 +976,7 @@ def update_lark_card_by_token(
         text=True,
         capture_output=True,
         timeout=timeout,
-        env=build_env(),
+        env=build_env(strip_proxy=True),
     )
     return _lark_api_ok(res, "card update", logger=logger)
 
@@ -973,7 +1007,7 @@ def reply_lark_msg(
         text=True,
         capture_output=True,
         timeout=timeout,
-        env=build_env(),
+        env=build_env(strip_proxy=True),
     )
     if res.returncode == 0:
         return _parse_lark_message_id(res.stdout)
@@ -997,7 +1031,7 @@ def reply_lark_msg(
         text=True,
         capture_output=True,
         timeout=timeout,
-        env=build_env(),
+        env=build_env(strip_proxy=True),
     )
     if res2.returncode == 0:
         return _parse_lark_message_id(res2.stdout)
@@ -1035,7 +1069,7 @@ def update_lark_card_by_message_id(
             text=True,
             capture_output=True,
             timeout=timeout,
-            env=build_env(),
+            env=build_env(strip_proxy=True),
         )
     except Exception as exc:
         if logger:
@@ -1227,15 +1261,25 @@ def find_transcript_path(conv_id: str, brain_roots: Optional[list[Path]] = None)
     return None
 
 
-def _parse_iso_ts(ts: str) -> Optional[float]:
-    if not ts:
+def parse_iso_ts(ts: str) -> Optional[float]:
+    """Parse RFC3339/ISO-8601 timestamps safely on Python 3.9+ (including nanosecond precision)."""
+    raw = (ts or "").strip()
+    if not raw:
         return None
+    norm = raw.replace("Z", "+00:00")
+    # Python 3.9 fromisoformat only accepts 3 or 6 fractional digits; truncate/pad to 6
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\.(\d+)([+-]\d{2}:\d{2})?$", norm)
+    if m:
+        frac = (m.group(2)[:6]).ljust(6, "0")
+        norm = f"{m.group(1)}.{frac}{m.group(3) or ''}"
     try:
-        from datetime import datetime
-
-        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+        return datetime.fromisoformat(norm).timestamp()
     except Exception:
         return None
+
+
+def _parse_iso_ts(ts: str) -> Optional[float]:
+    return parse_iso_ts(ts)
 
 
 def _extract_user_req_text(raw: str) -> str:
@@ -1406,3 +1450,786 @@ def fmt_age(seconds: Optional[float]) -> str:
         return f"{mins}m{rem:02d}s 前"
     hrs, mins = divmod(mins, 60)
     return f"{hrs}h{mins:02d}m 前"
+
+
+# ---------- Report mode, quiet hours, and smart PDF/text delivery ----------
+
+
+VALID_REPORT_MODES = ("smart", "pdf", "text")
+
+
+def get_report_mode(cfg: dict[str, Any]) -> str:
+    explicit = (kv_get("report_mode") or "").strip().lower()
+    if explicit in VALID_REPORT_MODES:
+        return explicit
+    raw = str(cfg.get("default_report_mode", "smart") or "smart").strip().lower()
+    return raw if raw in VALID_REPORT_MODES else "smart"
+
+
+def get_quiet_hours(cfg: dict[str, Any]) -> dict[str, Any]:
+    explicit = (kv_get("quiet_hours") or "").strip().lower()
+    if explicit == "off":
+        return {"enabled": False, "start_hour": 0, "end_hour": 8}
+    m = re.match(r"^(\d{1,2})\s*[-:]\s*(\d{1,2})$", explicit)
+    if m:
+        return {"enabled": True, "start_hour": int(m.group(1)) % 24, "end_hour": int(m.group(2)) % 24}
+
+    qh = cfg.get("quiet_hours")
+    if isinstance(qh, dict):
+        return {
+            "enabled": bool(qh.get("enabled", True)),
+            "start_hour": int(qh.get("start_hour", 0)) % 24,
+            "end_hour": int(qh.get("end_hour", 8)) % 24,
+        }
+    return {"enabled": True, "start_hour": 0, "end_hour": 8}
+
+
+def is_in_quiet_hours(cfg: dict[str, Any], now_dt: Optional[datetime] = None) -> bool:
+    qh = get_quiet_hours(cfg)
+    if not qh.get("enabled"):
+        return False
+    tz_offset = int(cfg.get("timezone_offset_hours", 8))
+    now = now_dt or datetime.now(timezone(timedelta(hours=tz_offset)))
+    start = int(qh.get("start_hour", 0)) % 24
+    end = int(qh.get("end_hour", 8)) % 24
+    if start == end:
+        return False
+    h = now.hour
+    if start < end:
+        return start <= h < end
+    return h >= start or h < end
+
+
+def _prune_old_pdfs(pdf_dir: Path, keep: int = 50) -> None:
+    try:
+        files = sorted(pdf_dir.glob("*.pdf"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in files[keep:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def send_smart_lark_report(
+    cfg: dict[str, Any],
+    open_id: str,
+    header: str,
+    body_md: str,
+    *,
+    title: str = "",
+    reply_to: str = "",
+    prompt_quote: str = "",
+    footer: str = "",
+    force_text: bool = False,
+    render_timeout: int = 10,
+    upload_timeout: int = 15,
+    logger: Optional[logging.Logger] = None,
+) -> Optional[str]:
+    """Deliver concise text for short outputs, or mobile TL;DR + styled A4 PDF for long/table reports."""
+    import feishu_media
+
+    report_mode = "text" if force_text else get_report_mode(cfg)
+    max_chat_chars = int(cfg.get("smart_pdf_threshold_chars", 680))
+    max_chat_lines = int(cfg.get("smart_pdf_threshold_lines", 12))
+    tz_offset = int(cfg.get("timezone_offset_hours", 8))
+    clean_body = (body_md or "").strip()
+
+    def _send_text(text: str, timeout: int = 10) -> Optional[str]:
+        if reply_to:
+            return reply_lark_msg(cfg, reply_to, text, fallback_open_id=open_id, timeout=timeout, logger=logger)
+        return send_lark_dm(cfg, open_id, text, timeout=timeout, logger=logger)
+
+    if feishu_media.should_send_as_pdf(
+        clean_body,
+        report_mode=report_mode,
+        max_chat_chars=max_chat_chars,
+        max_chat_lines=max_chat_lines,
+    ):
+        pdf_dir = BASE_DIR / "pdfs"
+        pdf_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone(timedelta(hours=tz_offset))).strftime("%Y%m%d_%H%M%S")
+        pdf_title = title or re.sub(r"[*`#✅⚠️🛑⏱️]", "", header).strip()[:60] or "Antigravity Report"
+        pdf_path = pdf_dir / f"{ts}_{feishu_media.slugify(pdf_title)}.pdf"
+        full_doc_md = f"{prompt_quote}{clean_body}" if prompt_quote else clean_body
+        rendered = feishu_media.render_markdown_to_pdf(
+            full_doc_md,
+            title=pdf_title,
+            out_pdf_path=str(pdf_path),
+            brand="agy-lark",
+            tz_offset_hours=tz_offset,
+            timeout=render_timeout,
+            logger=logger,
+        )
+        if rendered:
+            tldr = feishu_media.build_mobile_tldr(clean_body, max_lines=3, max_chars=240)
+            chat_parts = [header]
+            if prompt_quote:
+                chat_parts.append(prompt_quote.strip())
+            if tldr:
+                chat_parts.append(tldr)
+            chat_parts.append("📎 完整排版报告见下方 PDF（`/report text` 可切纯文本）")
+            chat_msg = clean_markdown_for_lark(
+                "\n\n".join(chat_parts),
+                max_chars=1200,
+                footer=footer,
+            )
+            bot_msg_id = _send_text(chat_msg, timeout=10)
+            pdf_msg_id = feishu_media.stage_and_send_media(
+                cfg.get("lark_bin", "lark-cli"),
+                user_id=open_id,
+                flag="--file",
+                src_path=rendered,
+                timeout=upload_timeout,
+                env=build_env(strip_proxy=True),
+                logger=logger,
+            )
+            _prune_old_pdfs(pdf_dir, keep=50)
+            if pdf_msg_id:
+                return bot_msg_id
+            # PDF upload failed: gracefully send full text fallback so report is never lost
+            if logger:
+                logger.warning("PDF upload failed after TL;DR; sending full Markdown text fallback")
+
+    full_md = f"{header}\n{prompt_quote}{clean_body}" if prompt_quote else f"{header}\n\n{clean_body}"
+    full_md = clean_markdown_for_lark(
+        full_md, max_chars=int(cfg.get("max_reply_chars", 3600)), footer=footer
+    )
+    return _send_text(full_md, timeout=12)
+
+
+# ---------- Live Antigravity LS endpoint registry & instant agentapi injection ----------
+
+
+def resolve_agentapi_bin(preferred: str = "") -> str:
+    candidates = [
+        preferred,
+        os.environ.get("ANTIGRAVITY_AGENTAPI_EXE", ""),
+        shutil.which("agentapi") or "",
+        str(Path.home() / ".gemini" / "antigravity-cli" / "bin" / "agentapi"),
+        str(Path.home() / ".gemini" / "antigravity" / "bin" / "agentapi"),
+    ]
+    for cand in candidates:
+        c = (cand or "").strip()
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return "agentapi"
+
+
+def record_live_endpoint(
+    conv_id: str,
+    ls_address: str,
+    csrf_token: str,
+    agentapi_bin: str = "",
+    cwd: str = "",
+) -> None:
+    if not conv_id or not ls_address or not csrf_token:
+        return
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO live_endpoints(conv_id, ls_address, csrf_token, agentapi_bin, cwd, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?)
+            ON CONFLICT(conv_id) DO UPDATE SET
+                ls_address = excluded.ls_address,
+                csrf_token = excluded.csrf_token,
+                agentapi_bin = CASE WHEN excluded.agentapi_bin != '' THEN excluded.agentapi_bin ELSE live_endpoints.agentapi_bin END,
+                cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE live_endpoints.cwd END,
+                updated_at = excluded.updated_at
+            """,
+            (conv_id, ls_address, csrf_token, agentapi_bin or "", cwd or "", time.time()),
+        )
+
+
+def record_live_endpoint_from_env(conv_id: str = "", cwd: str = "") -> bool:
+    cid = (conv_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if not cid or not addr or not csrf:
+        return False
+    agentapi_exe = resolve_agentapi_bin(os.environ.get("ANTIGRAVITY_AGENTAPI_EXE", ""))
+    record_live_endpoint(cid, addr, csrf, agentapi_bin=agentapi_exe, cwd=cwd)
+    return True
+
+
+def get_live_endpoint(conv_id: str) -> Optional[dict[str, Any]]:
+    if not conv_id:
+        return None
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM live_endpoints WHERE conv_id = ?", (conv_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def list_recent_live_endpoints(limit: int = 12) -> list[dict[str, Any]]:
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM live_endpoints ORDER BY updated_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def call_conv_service(
+    ls_address: str,
+    csrf_token: str,
+    method: str,
+    payload: dict[str, Any],
+    timeout: float = 2.5,
+) -> dict[str, Any]:
+    if not ls_address or not csrf_token:
+        return {"error": "missing ls_address or csrf_token"}
+    req = urllib.request.Request(
+        f"http://{ls_address}/product.v1.ConversationService/{method}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf_token,
+        },
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+def _candidate_endpoints_for_conv(conv_id: str) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    seen_addrs: set[str] = set()
+
+    def _add(ep: Optional[dict[str, Any]]) -> None:
+        if not ep:
+            return
+        addr = str(ep.get("ls_address") or "").strip()
+        csrf = str(ep.get("csrf_token") or "").strip()
+        if not addr or not csrf or addr in seen_addrs:
+            return
+        seen_addrs.add(addr)
+        candidates.append(ep)
+
+    _add(get_live_endpoint(conv_id))
+    env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    env_csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if env_addr and env_csrf:
+        _add(
+            {
+                "conv_id": conv_id,
+                "ls_address": env_addr,
+                "csrf_token": env_csrf,
+                "agentapi_bin": resolve_agentapi_bin(),
+            }
+        )
+    for ep in list_recent_live_endpoints(limit=8):
+        _add(ep)
+    return candidates
+
+
+def probe_live_session(conv_id: str, timeout: float = 2.5) -> Optional[dict[str, Any]]:
+    """Return live endpoint + real-time runState for conv_id if its Antigravity LS is alive, else None."""
+    if not conv_id:
+        return None
+    for ep in _candidate_endpoints_for_conv(conv_id):
+        resp = call_conv_service(
+            ep["ls_address"],
+            ep["csrf_token"],
+            "GetConversation",
+            {"conversationId": conv_id},
+            timeout=timeout,
+        )
+        if "error" in resp:
+            continue
+        conv = resp.get("conversation", resp) if isinstance(resp, dict) else {}
+        st = conv.get("state", {}) if isinstance(conv, dict) else {}
+        ann = conv.get("annotations", {}) if isinstance(conv, dict) else {}
+        rs = st.get("runState", "")
+        if not rs:
+            continue
+        return {
+            "conv_id": conv_id,
+            "ls_address": ep["ls_address"],
+            "csrf_token": ep["csrf_token"],
+            "agentapi_bin": resolve_agentapi_bin(ep.get("agentapi_bin", "")),
+            "run_state": rs,
+            "update_time": st.get("updateTime", ""),
+            "title": ann.get("title") or st.get("title") or "",
+        }
+    return None
+
+
+def list_live_conversations(limit: int = 12, timeout: float = 2.5) -> list[dict[str, Any]]:
+    """Query live Antigravity LS instances (from env or state.db) for real-time conversation status."""
+    endpoints = _candidate_endpoints_for_conv("")
+    seen_cids: dict[str, dict[str, Any]] = {}
+    for ep in endpoints:
+        resp = call_conv_service(
+            ep["ls_address"],
+            ep["csrf_token"],
+            "ListConversations",
+            {"pageSize": limit},
+            timeout=timeout,
+        )
+        if "error" in resp:
+            continue
+        for c in resp.get("conversations", [])[:limit]:
+            cid = c.get("id", "")
+            if not cid:
+                continue
+            st = c.get("state", {}) if isinstance(c.get("state"), dict) else {}
+            ann = c.get("annotations", {}) if isinstance(c.get("annotations"), dict) else {}
+            rec = {
+                "conv_id": cid,
+                "short_id": short_id(cid),
+                "run_state": st.get("runState", "UNKNOWN"),
+                "update_time": st.get("updateTime", ""),
+                "title": str(ann.get("title") or st.get("title") or "(untitled)")[:80],
+                "ls_address": ep["ls_address"],
+            }
+            prev = seen_cids.get(cid)
+            if not prev or rec["update_time"] > prev["update_time"]:
+                seen_cids[cid] = rec
+    rows = sorted(seen_cids.values(), key=lambda x: x.get("update_time") or "", reverse=True)
+    return rows[:limit]
+
+
+def mark_feishu_injection(conv_id: str, user_msg_id: str = "", open_id: str = "") -> None:
+    if not conv_id:
+        return
+    kv_set(
+        f"injected:{conv_id}",
+        json.dumps({"ts": time.time(), "user_msg_id": user_msg_id, "open_id": open_id}),
+    )
+
+
+def pop_recent_injection(conv_id: str, max_age_sec: int = 3600) -> Optional[dict[str, Any]]:
+    if not conv_id:
+        return None
+    raw = kv_get(f"injected:{conv_id}", "")
+    if not raw:
+        return None
+    kv_set(f"injected:{conv_id}", "")
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and (time.time() - float(data.get("ts", 0))) <= max_age_sec:
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def inject_live_message(
+    conv_id: str,
+    content: str,
+    *,
+    title: str = "[飞书指令]",
+    user_msg_id: str = "",
+    open_id: str = "",
+    timeout: float = 10.0,
+    logger: Optional[logging.Logger] = None,
+) -> tuple[bool, str, Optional[dict[str, Any]]]:
+    """Asynchronously inject a message into a live Antigravity conversation via `agentapi send-message`."""
+    live = probe_live_session(conv_id)
+    if not live:
+        return False, "no live Antigravity session endpoint", None
+
+    agentapi = live["agentapi_bin"]
+    env = build_env(
+        {
+            "ANTIGRAVITY_LS_ADDRESS": live["ls_address"],
+            "ANTIGRAVITY_CSRF_TOKEN": live["csrf_token"],
+        },
+        strip_proxy=True,
+    )
+    cmd = [agentapi, "send-message", f"--title={title}", conv_id, content]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    except Exception as exc:
+        if logger:
+            logger.warning("agentapi send-message exception for %s: %s", short_id(conv_id), exc)
+        return False, str(exc), live
+
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:200]
+        if logger:
+            logger.warning("agentapi send-message failed (%s) for %s: %s", res.returncode, short_id(conv_id), err)
+        return False, err, live
+
+    # Only mark user-initiated Feishu injection (not internal Watchdog wakeups) so quiet hours stay respected
+    if user_msg_id or open_id:
+        mark_feishu_injection(conv_id, user_msg_id=user_msg_id, open_id=open_id)
+    return True, "ok", live
+
+
+# ---------- Zero-ID Mobile Window Dashboard (presence lock + live LS + transcript) ----------
+
+
+def _default_presence_roots() -> list[Path]:
+    home = Path.home()
+    return [
+        home / ".gemini" / "antigravity-cli" / "presence",
+        home / ".gemini" / "antigravity" / "presence",
+        home / ".gemini" / "antigravity-ide" / "presence",
+    ]
+
+
+def _is_presence_lock_held(lock_file: Path) -> bool:
+    """Check if another process holds a lock on `lock_file` without ever taking an exclusive lock."""
+    fd = -1
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(str(lock_file), flags)
+        # On macOS/Darwin, F_GETLK probes BSD flock locks zero-lock without acquiring anything
+        if sys.platform == "darwin":
+            try:
+                flock_struct = struct.pack("qqihh", 0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET)
+                res = fcntl.fcntl(fd, fcntl.F_GETLK, flock_struct)
+                _, _, _, l_type, _ = struct.unpack("qqihh", res)
+                return l_type != fcntl.F_UNLCK
+            except OSError:
+                pass
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def discover_open_session_ids(presence_roots: Optional[list[Path]] = None) -> set[str]:
+    """Detect currently open Antigravity terminal/IDE windows via lock probe on presence/*.lock."""
+    open_ids: set[str] = set()
+    roots = _default_presence_roots() if presence_roots is None else presence_roots
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for lock_file in root.glob("*.lock"):
+                cid = lock_file.stem
+                if cid and _is_presence_lock_held(lock_file):
+                    open_ids.add(cid)
+        except OSError:
+            continue
+    return open_ids
+
+
+def _recent_brain_cids(limit: int = 12, brain_roots: Optional[list[Path]] = None) -> list[tuple[float, str]]:
+    found: dict[str, float] = {}
+    roots = _default_brain_roots() if brain_roots is None else brain_roots
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for child in root.iterdir():
+                if not child.is_dir():
+                    continue
+                tp = child / ".system_generated" / "logs" / "transcript.jsonl"
+                if tp.is_file():
+                    try:
+                        mt = tp.stat().st_mtime
+                        if mt > found.get(child.name, 0.0):
+                            found[child.name] = mt
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    items = sorted(((mt, cid) for cid, mt in found.items()), reverse=True)
+    return items[:limit]
+
+
+def save_window_slots(windows: list[dict[str, Any]]) -> None:
+    slots: dict[str, dict[str, str]] = {}
+    for w in windows:
+        slots[str(w["idx"])] = {
+            "conv_id": w["conv_id"],
+            "project_name": w["project_name"],
+            "cwd": w["cwd"],
+            "title": w["title"],
+        }
+    payload = {"saved_at": time.time(), "slots": slots}
+    kv_set("window_slots", json.dumps(payload, ensure_ascii=False))
+
+
+def lookup_window_slot(slot_str: str, max_age_sec: Optional[float] = None) -> Optional[dict[str, str]]:
+    key = (slot_str or "").strip().lstrip("#")
+    if not key.isdigit() or key == "0":
+        return None
+    raw = kv_get("window_slots", "") or ""
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return None
+        if "slots" in parsed and isinstance(parsed["slots"], dict):
+            saved_at = float(parsed.get("saved_at", 0.0))
+            if max_age_sec is not None and (time.time() - saved_at) > max_age_sec:
+                return None
+            slots = parsed["slots"]
+        else:
+            slots = parsed
+        if key in slots and isinstance(slots[key], dict):
+            return slots[key]
+    except Exception:
+        pass
+    return None
+
+
+def _safe_card_snippet(text: str, max_len: int) -> str:
+    s = re.sub(r"\s+", " ", text or "").strip()
+    s = s.replace("<", "＜").replace(">", "＞")
+    if len(s) > max_len:
+        s = s[: max_len - 1].rstrip() + "…"
+    # Close unbalanced inline backticks so Card 2.0 markdown stays valid
+    if s.count("`") % 2 == 1:
+        s = s.rstrip("…") + "`…" if s.endswith("…") else s + "`"
+    return s
+
+
+def build_window_dashboard(
+    cfg: dict[str, Any],
+    limit: int = 6,
+    *,
+    presence_roots: Optional[list[Path]] = None,
+    brain_roots: Optional[list[Path]] = None,
+    live_convs: Optional[list[dict[str, Any]]] = None,
+) -> list[dict[str, Any]]:
+    """Build a unified, numbered list of open & recent Antigravity windows with live task summaries."""
+    now = time.time()
+    open_ids = discover_open_session_ids(presence_roots=presence_roots)
+    live_list = list_live_conversations(limit=max(limit * 2, 12)) if live_convs is None else live_convs
+    live_by_cid = {r["conv_id"]: r for r in live_list if r.get("conv_id")}
+
+    db_convs = {r["conv_id"]: r for r in list_recent_conversations(limit=15)}
+    db_eps = {r["conv_id"]: r for r in list_recent_live_endpoints(limit=15)}
+    brain_recent = _recent_brain_cids(limit=max(limit * 2, 12), brain_roots=brain_roots)
+    brain_mtime = {cid: mt for mt, cid in brain_recent}
+
+    candidate_cids: list[str] = []
+    seen: set[str] = set()
+    max_candidates = max(limit * 2 + 4, 14)
+
+    def _add(cid: str) -> None:
+        if cid and cid not in seen and len(candidate_cids) < max_candidates:
+            seen.add(cid)
+            candidate_cids.append(cid)
+
+    # 1. Open terminal windows first (sorted by latest transcript activity)
+    for cid in sorted(open_ids, key=lambda c: brain_mtime.get(c, 0.0), reverse=True):
+        _add(cid)
+    # 2. Live LS top-level conversations
+    for r in live_list:
+        _add(r.get("conv_id", ""))
+    # 3. Recently recorded top-level DB conversations (never pollute list with background subagents)
+    for cid in db_convs:
+        _add(cid)
+    if not candidate_cids:
+        for _, cid in brain_recent:
+            _add(cid)
+
+    pinned_cid = get_pinned_conv_id()
+    active_cid = (kv_get("active_conv_id", "") or "").strip()
+    entries: list[dict[str, Any]] = []
+
+    for cid in candidate_cids:
+        is_open = cid in open_ids
+        live_rec = live_by_cid.get(cid) or {}
+        db_rec = db_convs.get(cid) or {}
+        ep_rec = db_eps.get(cid) or {}
+        peek = peek_conversation(cid, brain_roots=brain_roots)
+
+        if not is_open and not live_rec and not peek.get("found") and not db_rec:
+            continue
+
+        cwd = str(db_rec.get("cwd") or ep_rec.get("cwd") or "")
+        project_name = str(db_rec.get("project_name") or (project_name_for_cwd(cfg, cwd) if cwd else "workspace"))
+
+        ls_state = str(live_rec.get("run_state") or "")
+        peek_state = str(peek.get("state") or "empty")
+        # Trust peek's in-flight state ONLY when window is actually open and LS does not say IDLE
+        if ls_state == "RUN_STATE_RUNNING" or (
+            is_open and ls_state != "RUN_STATE_IDLE" and peek_state == "running_tool"
+        ):
+            state_key = "running"
+            state_icon = "🟢"
+            state_label = "干活中"
+        elif is_open and ls_state != "RUN_STATE_IDLE" and peek_state == "waiting_model":
+            state_key = "waiting"
+            state_icon = "🟡"
+            state_label = "思考中"
+        elif is_open:
+            state_key = "open_idle"
+            state_icon = "⚪"
+            state_label = "开着(空闲)"
+        else:
+            state_key = "closed"
+            state_icon = "⚫"
+            state_label = "已关闭"
+
+        raw_title = str(live_rec.get("title") or "").strip()
+        if raw_title == "(untitled)":
+            raw_title = ""
+        user_task = str(peek.get("last_user_prompt") or db_rec.get("last_prompt") or "").strip()
+        has_distinct_title = bool(raw_title)
+        title = _safe_card_snippet(raw_title or user_task or f"会话 #{short_id(cid)}", 44)
+
+        if state_key == "running" and peek.get("active_tools"):
+            work_now = "正在执行：" + peek["active_tools"][0]
+        elif peek.get("recent_actions"):
+            work_now = "最近动作：" + peek["recent_actions"][-1]
+        elif peek.get("last_reply"):
+            first_line = next((ln.strip() for ln in peek["last_reply"].splitlines() if ln.strip()), "")
+            work_now = "最新进展：" + first_line
+        elif db_rec.get("last_summary"):
+            work_now = "最近摘要：" + str(db_rec["last_summary"]).replace("\n", " ")
+        else:
+            work_now = "暂无动作记录"
+
+        age_sec = peek.get("last_activity_age_sec")
+        if age_sec is None and live_rec.get("update_time"):
+            ts_val = parse_iso_ts(live_rec["update_time"])
+            if ts_val is not None:
+                age_sec = max(0.0, now - ts_val)
+        if age_sec is None and db_rec.get("updated_at"):
+            age_sec = max(0.0, now - float(db_rec["updated_at"]))
+
+        sort_ts = now - (age_sec if age_sec is not None else 1e9)
+        entries.append(
+            {
+                "conv_id": cid,
+                "short_id": short_id(cid),
+                "is_open": is_open,
+                "is_pinned": cid == pinned_cid,
+                "is_active": cid == active_cid,
+                "state_key": state_key,
+                "state_icon": state_icon,
+                "state_label": state_label,
+                "project_name": project_name,
+                "cwd": cwd,
+                "title": title,
+                "user_task": _safe_card_snippet(user_task, 76) if has_distinct_title and user_task else "",
+                "work_now": _safe_card_snippet(work_now, 92),
+                "age_sec": age_sec,
+                "age_str": fmt_age(age_sec),
+                "_sort_key": (1 if is_open else 0, 1 if state_key == "running" else 0, sort_ts),
+            }
+        )
+
+    entries.sort(key=lambda x: x["_sort_key"], reverse=True)
+    selected = entries[:limit]
+    for idx, item in enumerate(selected, start=1):
+        item["idx"] = idx
+        item.pop("_sort_key", None)
+    if selected:
+        save_window_slots(selected)
+    return selected
+
+
+def build_window_dashboard_card(windows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build a mobile-friendly Feishu Interactive Card 2.0 with one-tap Switch & Peek buttons."""
+    open_cnt = sum(1 for w in windows if w.get("is_open"))
+    title = f"🖥️ 电脑上的 Agent 窗口（当前打开 {open_cnt} 个）"
+    elements: list[dict[str, Any]] = []
+
+    if not windows:
+        elements.append({"tag": "markdown", "content": "当前未检测到打开或最近的 Antigravity 会话。"})
+    else:
+        for i, w in enumerate(windows):
+            idx = w["idx"]
+            cid = w["conv_id"]
+            pin_badge = " 📌" if w.get("is_pinned") else ""
+            lines = [
+                f"**[{idx}] {w['state_icon']} {w['project_name']}** · {w['state_label']}（{w['age_str']}）{pin_badge}",
+                f"**主题**：{w['title']}",
+            ]
+            if w.get("user_task") and w["user_task"] != w["title"]:
+                lines.append(f"**任务**：{w['user_task'][:72]}")
+            lines.append(f"**动态**：{w['work_now']}")
+            elements.append({"tag": "markdown", "content": "\n".join(lines)})
+
+            select_label = f"✅ 当前主窗 [{idx}]" if w.get("is_pinned") else f"📌 切到窗口 [{idx}]"
+            select_type = "default" if w.get("is_pinned") else "primary"
+            elements.append(
+                {
+                    "tag": "column_set",
+                    "flex_mode": "none",
+                    "horizontal_spacing": "8px",
+                    "columns": [
+                        {
+                            "tag": "column",
+                            "width": "auto",
+                            "elements": [
+                                {
+                                    "tag": "button",
+                                    "text": {"tag": "plain_text", "content": select_label},
+                                    "type": select_type,
+                                    "behaviors": [
+                                        {
+                                            "type": "callback",
+                                            "value": {"op": "select_win", "cid": cid, "idx": idx},
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            "tag": "column",
+                            "width": "auto",
+                            "elements": [
+                                {
+                                    "tag": "button",
+                                    "text": {"tag": "plain_text", "content": f"👀 看进度 [{idx}]"},
+                                    "type": "default",
+                                    "behaviors": [
+                                        {
+                                            "type": "callback",
+                                            "value": {"op": "peek_win", "cid": cid, "idx": idx},
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    ],
+                }
+            )
+            if i < len(windows) - 1:
+                elements.append({"tag": "hr"})
+
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": (
+                "<font color='grey'>无需记对话号！直接点按钮切换，或回复：\n"
+                "• `切1` / `1` — 切到 1 号窗口，之后直接发消息即可\n"
+                "• `#1 你的指令` — 不切主窗，直接给 1 号窗口下指令\n"
+                "• `看1` — 秒查 1 号窗口详细进度</font>"
+            ),
+        }
+    )
+
+    return {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": "blue",
+            "title": {"tag": "plain_text", "content": title},
+        },
+        "body": {"elements": elements},
+    }

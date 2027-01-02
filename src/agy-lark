@@ -24,11 +24,17 @@ name, cwd = common.get_active_project(cfg)
 cid = common.kv_get("active_conv_id", "") or "(new)"
 perm = common.kv_get("perm_mode", cfg.get("default_perm_mode", "turbo"))
 approve = common.get_approve_mode(cfg)
+report = common.get_report_mode(cfg)
+qh = common.get_quiet_hours(cfg)
+qh_str = f"{qh['start_hour']:02d}:00-{qh['end_hour']:02d}:00" if qh.get("enabled") else "off"
 notify = common.kv_get("notify_mode", cfg.get("default_notify_mode", "tasks"))
 pending = len(common.list_pending_approvals())
+live_eps = len(common.list_recent_live_endpoints(20))
 print("Active project :", name, f"({cwd})")
 print("Active conv    :", cid)
 print("Approve mode   :", approve, f"(pending: {pending})")
+print("Report mode    :", report, f"(quiet: {qh_str})")
+print("Live endpoints :", live_eps)
 print("Perm mode      :", perm)
 print("Notify mode    :", notify)
 PY
@@ -98,6 +104,9 @@ print(out)
 sys.exit(rc)
 PY
     ;;
+  live)
+    python3 "$BASE/watchdog_probe.py" --list-convs "${@:2}"
+    ;;
   logs)
     LOG_FILES=()
     for f in "$BASE/logs/bridge.log" "$BASE/logs/stop_hook.log" "$BASE/logs/pre_tool_hook.log"; do
@@ -112,7 +121,7 @@ PY
     tail -n 40 -f "${LOG_FILES[@]}"
     ;;
   *)
-    echo "Usage: agy-lark {status|start|stop|restart|logs|approve [<id>] [y|ya|n]|mode [dual|local|feishu|auto|off]}"
+    echo "Usage: agy-lark {status|start|stop|restart|logs|live|approve [<id>] [y|ya|n]|mode [auto|dual|local|feishu|off]}"
     exit 1
     ;;
 esac

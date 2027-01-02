@@ -20,43 +20,44 @@ import common  # noqa: E402
 
 logger = common.setup_logger("bridge", "bridge.log")
 
-HELP_TEXT = """**Antigravity 飞书操控指令**
+HELP_TEXT = """**Antigravity 飞书操控指令（无需记对话号！）**
 
-**日常对话**
-• 直接发消息：在当前项目继续当前会话
-• 回复机器人任意消息：自动续接该消息对应的项目与会话
-• `@项目名 你的指令`：单次指定项目执行（例：`@my-project 看下 git status`）
+**零 ID 选窗口 & 实时直控**
+• 发 **`在干嘛`** / **`看看窗口`** / `/live`：弹出**可视化窗口面板卡片**，显示电脑上开着哪些窗口、各自在干嘛，**点按钮一键切换或看进度**！
+• 发 **`切1`**（或无待审批时直接发 `1`）：切到 1 号窗口并固定，之后直接打字就是跟它聊
+• 发 **`#1 你的指令`**（或 `1: 你的指令`）：不切主窗，直接给 1 号窗口毫秒级发指令
+• 发 **`看1`**（或 `?1`）：1 秒只读查看 1 号窗口详细进度
+• 直接发消息：优先通过 `agentapi` **毫秒级直送活跃终端窗口**；回复机器人任意消息自动续接原窗口
 
-**双通道审批（Mac 桌面弹窗 + 飞书卡片）**
-• 收到审批卡片后：直接点按钮，或回复 `y`（允许本次）/ `ya`（同类免问）/ `n`（拒绝）；也可直接在 Mac 桌面弹窗或终端 `agy-lark approve` 处理
-• 多条待审批时可指定编号：`y A2` / `ya A2` / `n A2`
-• `/approvals`：查看当前待审批列表
-• `/approve [dual|local|feishu|auto|off]`：切换审批策略（`dual`=Mac 桌面+飞书双通道，`local`=仅本地原生确认，`feishu`=仅飞书，`auto`=常规自动放行，`off`=关闭）
-• `/allowlist [clear|rm <前缀>]`：查看或清理「同类免问」白名单
+**智能审批（默认 auto：常规放行，真高危才弹）**
+• 收到审批卡片后：点按钮或回复 `y`（允许）/ `ya`（同类免问）/ `n`（拒绝）；多条待审可写 `y A2`
+• `/approvals` · `/approve [auto|dual|local|feishu|off]` · `/allowlist [clear|rm <前缀>]`
 
-**多项目切换**
-• `/projects`（或 `/p`）：查看全部可用项目
-• `/use <项目名或路径>`（或 `/cd ...`）：切换默认项目（支持别名或任意路径如 `~/Documents/foo`）
-• `/add <别名> <路径>`：保存常用项目别名
-• `/rm <别名>`：删除项目别名
+**会话与多项目管理**
+• `/peek [编号或短ID]` · `/pin [编号或短ID]` · `/unpin` · `/wake <编号或短ID> <指令>`
+• `/sessions`（`/s`）· `/resume <编号或短ID>` · `/new [指令]` · `/cancel [短ID|all]`
+• `/projects`（`/p`）· `/use <项目或路径>` · `/add <别名> <路径>` · `/rm <别名>` · `/status`
 
-**会话与任务控制**
-• `/peek [短ID]`（或 `/peak`）：**1 秒只读查进度**，直接读窗口日志不卡锁、不等模型
-• `/pin [短ID]` / `/unpin`：固定（或取消固定）默认主干活窗口，防止多窗口漂移
-• `/new [指令]`：在当前项目新开一个干净会话
-• `/sessions`（或 `/s`）：查看最近会话列表
-• `/resume <短ID>`：切换到指定历史会话
-• `/status`：查看当前项目、会话、固定窗口、审批/权限模式与运行状态
-• `/cancel [短ID|all]`：中止指定或全部运行中的任务
+**汇报与执行偏好**
+• `/report [smart|pdf|text]`：汇报样式（默认 `smart`：短文直发，长报告/表格自动发手机 TL;DR + A4 PDF）
+• `/quiet [0-8|off]`：夜间免打扰时段（默认 0–8 点；你主动发消息或报错永远立即回）
+• `/perm [turbo|auto]` · `/model [default|模型名]` · `/notify [tasks|all|off]`"""
 
-**执行偏好**
-• `/perm [turbo|auto]`：切换飞书远程执行的免审批模式
-• `/model [default|模型名]`：指定或恢复默认模型
-• `/notify [tasks|all|off]`：终端完成汇报策略（`tasks`=仅任务，`all`=全部，`off`=关闭）"""
-
-APPROVE_WORDS = {"y", "yes", "ok", "allow", "1", "允许", "同意", "通过", "放行", "批准"}
-ALWAYS_WORDS = {"ya", "always", "all", "2", "总是允许", "同类免问", "记住", "永久允许"}
-DENY_WORDS = {"n", "no", "deny", "reject", "0", "拒绝", "不同意", "拦截", "取消"}
+APPROVE_WORDS = {"y", "yes", "ok", "allow", "允许", "同意", "通过", "放行", "批准"}
+ALWAYS_WORDS = {"ya", "always", "all", "总是允许", "同类免问", "记住", "永久允许"}
+DENY_WORDS = {"n", "no", "deny", "reject", "拒绝", "不同意", "拦截", "取消"}
+WINDOW_PANEL_TRIGGERS = {
+    "在干嘛",
+    "干嘛呢",
+    "看看窗口",
+    "看窗口",
+    "有哪些窗口",
+    "窗口",
+    "窗口列表",
+    "面板",
+    "看看进度",
+    "进度",
+}
 
 
 class Bridge:
@@ -94,6 +95,9 @@ class Bridge:
 
     def _notify_mode(self) -> str:
         return common.kv_get("notify_mode", self.cfg.get("default_notify_mode", "tasks")) or "tasks"
+
+    def _report_mode(self) -> str:
+        return common.get_report_mode(self.cfg)
 
     def _model(self) -> str:
         return common.kv_get("model", "") or ""
@@ -188,6 +192,48 @@ class Bridge:
                 pass
 
         op = str(val.get("op") or "").lower()
+        if op == "select_win":
+            cid = str(val.get("cid") or "").strip()
+            if not cid:
+                return
+            slot_idx = val.get("idx")
+            _, pname, cwd = self._resolve_target_conv(cid)
+            common.set_pinned_conv_id(cid)
+            if pname:
+                common.kv_set("active_project", pname)
+            if cwd:
+                common.kv_set("active_cwd", cwd)
+            common.kv_set("active_conv_id", cid)
+            windows = common.build_window_dashboard(cfg, limit=6)
+            token = event.get("token") or ""
+            if token:
+                common.update_lark_card_by_token(
+                    cfg, token, common.build_window_dashboard_card(windows), timeout=10, logger=logger
+                )
+            matched = next((w for w in windows if w["conv_id"] == cid), None)
+            label = f"[{matched['idx']}] {matched['project_name']}" if matched else f"#{common.short_id(cid)}"
+            title_hint = f"（{matched['title']}）" if matched and matched.get("title") else ""
+            common.send_lark_dm(
+                cfg,
+                operator_id,
+                f"📌 已切到窗口 **{label}**{title_hint}。\n现在直接发消息就会实时送达这个窗口！",
+                timeout=10,
+                logger=logger,
+            )
+            logger.info("card select_win idx=%s cid=%s by=%s", slot_idx, common.short_id(cid), operator_id)
+            return
+
+        if op == "peek_win":
+            cid = str(val.get("cid") or "").strip()
+            if not cid:
+                return
+            _, pname, cwd = self._resolve_target_conv(cid)
+            md = self._format_peek_markdown(cid, pname)
+            bot_mid = common.send_lark_dm(cfg, operator_id, md, timeout=12, logger=logger)
+            if bot_mid and cwd:
+                common.record_message_map(bot_mid, cid, pname or "workspace", cwd)
+            return
+
         approval_id = str(val.get("id") or "")
         if op not in ("approve", "always", "deny") or not approval_id:
             return
@@ -217,12 +263,28 @@ class Bridge:
     def _resolve_target_conv(
         self, arg: str, event: Optional[dict[str, Any]] = None
     ) -> tuple[str, str, str]:
-        """Resolve (conv_id, project_name, cwd) from explicit prefix, reply_to, pinned, or active."""
+        """Resolve (conv_id, project_name, cwd) from slot number (1..9), prefix, reply_to, pinned, or active."""
         cfg = self._reload_cfg()
         if arg:
+            slot = common.lookup_window_slot(arg)
+            if slot and slot.get("conv_id"):
+                cid = slot["conv_id"]
+                cwd = slot.get("cwd") or ""
+                pname = slot.get("project_name") or (common.project_name_for_cwd(cfg, cwd) if cwd else "")
+                if not cwd:
+                    pname_def, cwd = common.get_active_project(cfg)
+                    pname = pname or pname_def
+                return cid, pname, cwd
             row = common.find_conv_by_prefix(arg)
             if row:
                 return row["conv_id"], row["project_name"], row["cwd"]
+            ep = common.get_live_endpoint(arg.strip().lstrip("#"))
+            if ep:
+                ep_cwd = ep.get("cwd") or ""
+                if ep_cwd and Path(ep_cwd).is_dir():
+                    return ep["conv_id"], common.project_name_for_cwd(cfg, ep_cwd), ep_cwd
+                pname_def, cwd_def = common.get_active_project(cfg)
+                return ep["conv_id"], pname_def, cwd_def
             brain_cid = common.find_conv_id_in_brain(arg)
             if brain_cid:
                 pname, cwd = common.get_active_project(cfg)
@@ -253,6 +315,169 @@ class Bridge:
             return active_cid, pname, cwd
 
         return "", "", ""
+
+    def _format_peek_markdown(self, cid: str, pname: str) -> str:
+        info = common.peek_conversation(cid)
+        sid = common.short_id(cid)
+        if not info["found"]:
+            return f"未找到会话 `#{sid}` 的本地 transcript 日志（可能已清理）。"
+
+        state_labels = {
+            "running_tool": "🟢 正在执行工具",
+            "waiting_model": "🟡 等待模型响应",
+            "idle_replied": "✅ 本轮已完成（空闲）",
+            "empty": "⚪ 暂无步骤记录",
+        }
+        st_label = state_labels.get(info["state"], info["state"])
+        age_str = common.fmt_age(info["last_activity_age_sec"])
+        pinned_tag = " 📌" if cid == common.get_pinned_conv_id() else ""
+
+        lines = [
+            f"👀 **[{pname or 'workspace'} · #{sid}{pinned_tag}] 实时进度快照**",
+            f"• 状态：{st_label}（最后活动 {age_str} · 本轮 {info['tool_calls_count']} 步工具）",
+        ]
+        if info["last_user_prompt"]:
+            lines.append(f"• 当前任务：{info['last_user_prompt'][:120]}")
+
+        pending_for_conv = [
+            r for r in common.list_pending_approvals() if r.get("conv_id") == cid
+        ]
+        if pending_for_conv:
+            ids = ", ".join(f"`#{r['approval_id']}`" for r in pending_for_conv)
+            lines.append(f"• ⚠️ **等待审批**：{ids}")
+
+        with self.running_guard:
+            rt = self.running_tasks.get(cid)
+            if rt:
+                el = int(time.time() - rt["started_at"])
+                lines.append(f"• 🔄 飞书桥接执行中：已运行 {el}s（`{rt['prompt'][:45]}`）")
+
+        if info["active_tools"]:
+            lines.append("• 进行中工具：" + "；".join(info["active_tools"][:3]))
+        if info["recent_actions"]:
+            lines.append("\n**最近动作**")
+            for act in info["recent_actions"]:
+                lines.append(f"• {act}")
+
+        if info["last_reply"]:
+            excerpt = info["last_reply"]
+            if len(excerpt) > 1200:
+                excerpt = excerpt[:1200].rstrip() + "\n…（已截断）"
+            lines.append(f"\n**最新回复**\n{excerpt}")
+        elif info["last_thinking"]:
+            lines.append(f"\n**最新思考**\n{info['last_thinking'][:400]}")
+
+        footer = "—\n只读秒查（不占用锁）· 回复本条可给该窗口发指令 · 发 `看看窗口` 切窗口"
+        return common.clean_markdown_for_lark(
+            "\n".join(lines), max_chars=int(self.cfg.get("max_reply_chars", 3600)), footer=footer
+        )
+
+    def _send_window_dashboard(self, msg_id: str, open_id: str) -> None:
+        cfg = self._reload_cfg()
+        windows = common.build_window_dashboard(cfg, limit=6)
+        if not windows:
+            self._reply(msg_id, "当前未检测到打开或最近的 Antigravity 会话。", open_id)
+            return
+        card = common.build_window_dashboard_card(windows)
+        fallback_lines = ["**🖥️ 电脑上的 Agent 窗口**\n"]
+        for w in windows:
+            pin = " 📌" if w.get("is_pinned") else ""
+            fallback_lines.append(
+                f"**[{w['idx']}] {w['state_icon']} {w['project_name']}** · {w['state_label']}（{w['age_str']}）{pin}\n"
+                f"  主题：{w['title']}\n  动态：{w['work_now']}"
+            )
+        fallback_lines.append("\n回复 `切1` 切到 1 号窗口 · `#1 指令` 直接发给 1 号窗口 · `看1` 查进度。")
+        common.send_lark_card(
+            cfg, open_id, card, fallback_md="\n".join(fallback_lines), timeout=12, logger=logger
+        )
+
+    def _switch_to_window_slot(self, slot_num: str, msg_id: str, open_id: str) -> bool:
+        slot = common.lookup_window_slot(slot_num)
+        if not slot or not slot.get("conv_id"):
+            return False
+        cid = slot["conv_id"]
+        _, pname, cwd = self._resolve_target_conv(cid)
+        common.set_pinned_conv_id(cid)
+        if pname:
+            common.kv_set("active_project", pname)
+        if cwd:
+            common.kv_set("active_cwd", cwd)
+        common.kv_set("active_conv_id", cid)
+        title = slot.get("title") or f"#{common.short_id(cid)}"
+        self._reply(
+            msg_id,
+            f"📌 已切到 **[{slot_num}] {pname or 'workspace'}**（{title}）。\n现在直接发消息就会实时送达该窗口！",
+            open_id,
+        )
+        return True
+
+    def _try_handle_window_shortcut(
+        self, event: dict[str, Any], text: str, msg_id: str, open_id: str
+    ) -> bool:
+        """Handle natural mobile window queries & numbered shortcuts without needing any conversation ID."""
+        stripped = text.strip()
+        # If user explicitly replied/quoted a mapped conversation message, keep that reply inside that conversation
+        replying_to_conv = False
+        for parent_id in (event.get("reply_to"), event.get("root_id")):
+            if parent_id and common.lookup_message_map(parent_id):
+                replying_to_conv = True
+                break
+
+        # 1. Natural Chinese triggers -> visual window dashboard card (always allowed unless quoting a conv)
+        if not replying_to_conv and stripped in WINDOW_PANEL_TRIGGERS:
+            self._send_window_dashboard(msg_id, open_id)
+            return True
+
+        # 2. Switch to numbered window: explicit "切1"/"用2"/"选1"/"/1", or bare "1".."9" within 15m of dashboard
+        m_sw = re.match(r"^(?:切|切换|用|选|/)([1-9])$", stripped)
+        if m_sw:
+            num = m_sw.group(1)
+            if self._switch_to_window_slot(num, msg_id, open_id):
+                return True
+            self._reply(msg_id, f"未找到 `{num}` 号窗口，请先发 `看看窗口` 或 `/live` 刷新列表。", open_id)
+            return True
+        if not replying_to_conv and len(stripped) == 1 and stripped in "123456789":
+            if common.lookup_window_slot(stripped, max_age_sec=900):
+                return self._switch_to_window_slot(stripped, msg_id, open_id)
+            return False
+
+        # 3. Peek numbered window: "看1" / "?1" / "？1"
+        m_pk = re.match(r"^(?:看|\?|？)([1-9])$", stripped)
+        if m_pk:
+            num = m_pk.group(1)
+            slot = common.lookup_window_slot(num)
+            if not slot or not slot.get("conv_id"):
+                self._reply(msg_id, f"未找到 `{num}` 号窗口，请先发 `看看窗口` 刷新列表。", open_id)
+                return True
+            cid = slot["conv_id"]
+            _, pname, cwd = self._resolve_target_conv(cid)
+            pname = pname or slot.get("project_name") or "workspace"
+            cwd = cwd or slot.get("cwd") or ""
+            md = self._format_peek_markdown(cid, pname)
+            bot_mid = self._reply(msg_id, md, open_id)
+            if bot_mid and cwd:
+                common.record_message_map(bot_mid, cid, pname, cwd)
+            return True
+
+        # 4. Direct one-shot command to numbered window: explicit "#1 帮我跑测试"
+        m_cmd = re.match(r"^#([1-9])\s+(.+)$", stripped, re.DOTALL)
+        if m_cmd:
+            num = m_cmd.group(1)
+            body = m_cmd.group(2).strip()
+            slot = common.lookup_window_slot(num)
+            if not slot or not slot.get("conv_id"):
+                self._reply(msg_id, f"未找到 `{num}` 号窗口，请先发 `看看窗口` 刷新列表。", open_id)
+                return True
+            slot_cid = slot["conv_id"]
+            resolved_cid, pname, cwd = self._resolve_target_conv(slot_cid)
+            cid = resolved_cid or slot_cid
+            pname_def, cwd_def = common.get_active_project(self._reload_cfg())
+            pname = pname or slot.get("project_name") or pname_def
+            cwd = cwd or slot.get("cwd") or cwd_def
+            self._dispatch_message(body, cid, pname, cwd, msg_id, open_id)
+            return True
+
+        return False
 
     def _handle_command(
         self, text: str, msg_id: str, open_id: str, event: Optional[dict[str, Any]] = None
@@ -418,68 +643,10 @@ class Bridge:
         if cmd in ("/peek", "/peak"):
             cid, pname, cwd = self._resolve_target_conv(arg1, event)
             if not cid:
-                hint = f"未找到匹配会话 `{arg1}`。" if arg1 else "当前没有可查看的会话，请先发 `/sessions` 查看短 ID。"
+                hint = f"未找到匹配会话 `{arg1}`。" if arg1 else "当前没有可查看的会话，请先发 `看看窗口` 或 `/live`。"
                 self._reply(msg_id, hint, open_id)
                 return True
-            info = common.peek_conversation(cid)
-            sid = common.short_id(cid)
-            if not info["found"]:
-                self._reply(
-                    msg_id,
-                    f"未找到会话 `#{sid}` 的本地 transcript 日志（可能已清理）。",
-                    open_id,
-                )
-                return True
-
-            state_labels = {
-                "running_tool": "🟢 正在执行工具",
-                "waiting_model": "🟡 等待模型响应",
-                "idle_replied": "✅ 本轮已完成（空闲）",
-                "empty": "⚪ 暂无步骤记录",
-            }
-            st_label = state_labels.get(info["state"], info["state"])
-            age_str = common.fmt_age(info["last_activity_age_sec"])
-            pinned_tag = " 📌" if cid == common.get_pinned_conv_id() else ""
-
-            lines = [
-                f"👀 **[{pname or 'workspace'} · #{sid}{pinned_tag}] 实时进度快照**",
-                f"• 状态：{st_label}（最后活动 {age_str} · 本轮 {info['tool_calls_count']} 步工具）",
-            ]
-            if info["last_user_prompt"]:
-                lines.append(f"• 当前任务：{info['last_user_prompt'][:120]}")
-
-            pending_for_conv = [
-                r for r in common.list_pending_approvals() if r.get("conv_id") == cid
-            ]
-            if pending_for_conv:
-                ids = ", ".join(f"`#{r['approval_id']}`" for r in pending_for_conv)
-                lines.append(f"• ⚠️ **等待审批**：{ids}")
-
-            with self.running_guard:
-                rt = self.running_tasks.get(cid)
-                if rt:
-                    el = int(time.time() - rt["started_at"])
-                    lines.append(f"• 🔄 飞书桥接执行中：已运行 {el}s（`{rt['prompt'][:45]}`）")
-
-            if info["active_tools"]:
-                lines.append("• 进行中工具：" + "；".join(info["active_tools"][:3]))
-            if info["recent_actions"]:
-                lines.append("\n**最近动作**")
-                for act in info["recent_actions"]:
-                    lines.append(f"• {act}")
-
-            if info["last_reply"]:
-                excerpt = info["last_reply"]
-                if len(excerpt) > 1200:
-                    excerpt = excerpt[:1200].rstrip() + "\n…（已截断）"
-                lines.append(f"\n**最新回复**\n{excerpt}")
-            elif info["last_thinking"]:
-                lines.append(f"\n**最新思考**\n{info['last_thinking'][:400]}")
-
-            footer = "—\n只读秒查（不占用锁）· 回复本条可给该窗口发指令 · `/pin` 可固定主窗口"
-            md = common.clean_markdown_for_lark(
-                "\n".join(lines), max_chars=int(self.cfg.get("max_reply_chars", 3600)), footer=footer
-            )
+            md = self._format_peek_markdown(cid, pname)
             bot_msg_id = self._reply(msg_id, md, open_id)
             if bot_msg_id and cwd:
                 common.record_message_map(bot_msg_id, cid, pname or "workspace", cwd)
@@ -538,18 +705,19 @@ class Bridge:
 
         if cmd == "/resume":
             if not arg1:
-                self._reply(msg_id, "用法：`/resume <会话短ID>`（先用 `/sessions` 查看）", open_id)
+                self._reply(msg_id, "用法：`/resume <编号或会话短ID>`（先发 `看看窗口` 或 `/sessions`）", open_id)
                 return True
-            row = common.find_conv_by_prefix(arg1)
-            if not row:
+            cid, pname, cwd = self._resolve_target_conv(arg1, event)
+            if not cid:
                 self._reply(msg_id, f"未找到匹配会话：`{arg1}`", open_id)
                 return True
-            common.kv_set("active_project", row["project_name"])
-            common.kv_set("active_cwd", row["cwd"])
-            common.kv_set("active_conv_id", row["conv_id"])
+            common.kv_set("active_project", pname or "workspace")
+            if cwd:
+                common.kv_set("active_cwd", cwd)
+            common.kv_set("active_conv_id", cid)
             self._reply(
                 msg_id,
-                f"✅ 已切换到会话 `#{row['short_id']}`\n项目：**{row['project_name']}** (`{row['cwd']}`)",
+                f"✅ 已切换到会话 `#{common.short_id(cid)}`\n项目：**{pname or 'workspace'}** (`{cwd}`)",
                 open_id,
             )
             return True
@@ -569,9 +737,9 @@ class Bridge:
                 f"• 当前会话：{sid}",
                 f"• 固定主窗：{pin_note}",
                 f"• 终端审批：`{self._approve_mode()}`（待审批 {len(pending)} 条）",
-                f"• 远程权限：`{self._perm_mode()}`",
-                f"• 模型设置：`{model}`",
-                f"• 终端汇报：`{self._notify_mode()}`",
+                f"• 汇报样式：`{self._report_mode()}`（`smart`=长文自动转 A4 PDF）",
+                f"• 夜间免打扰：{self._fmt_quiet_hours()}",
+                f"• 远程权限：`{self._perm_mode()}` · 模型：`{model}` · 汇报策略：`{self._notify_mode()}`",
             ]
             with self.running_guard:
                 if self.running_tasks:
@@ -653,7 +821,83 @@ class Bridge:
                 self._reply(msg_id, f"当前终端汇报策略：`{self._notify_mode()}`\n可选：`/notify tasks` | `/notify all` | `/notify off`", open_id)
             return True
 
+        if cmd == "/report":
+            val = arg1.lower()
+            if val in common.VALID_REPORT_MODES:
+                common.kv_set("report_mode", val)
+                descs = {
+                    "smart": "短文直发聊天，长报告/含表格自动转 2–3 行 TL;DR + A4 PDF",
+                    "pdf": "多行汇报优先输出 TL;DR + A4 PDF",
+                    "text": "全部使用纯 Markdown 文本发送",
+                }
+                self._reply(msg_id, f"✅ 汇报样式已切换为 **{val}**（{descs[val]}）", open_id)
+            else:
+                self._reply(
+                    msg_id,
+                    f"当前汇报样式：`{self._report_mode()}`\n可选：`/report smart` | `/report pdf` | `/report text`",
+                    open_id,
+                )
+            return True
+
+        if cmd == "/quiet":
+            val = arg1.strip().lower()
+            if val == "off":
+                common.kv_set("quiet_hours", "off")
+                self._reply(msg_id, "✅ 已关闭夜间免打扰（所有日常汇报即时推送）。", open_id)
+            elif re.match(r"^\d{1,2}\s*[-:]\s*\d{1,2}$", val):
+                common.kv_set("quiet_hours", val)
+                self._reply(msg_id, f"✅ 夜间免打扰已设为 **{self._fmt_quiet_hours()}**（你主动发消息或报错永远绕过免打扰）。", open_id)
+            else:
+                self._reply(
+                    msg_id,
+                    f"当前夜间免打扰：**{self._fmt_quiet_hours()}**\n用法：`/quiet 0-8` 或 `/quiet off`",
+                    open_id,
+                )
+            return True
+
+        if cmd in ("/live", "/w", "/watch", "/windows"):
+            self._send_window_dashboard(msg_id, open_id)
+            return True
+
+        if cmd == "/wake":
+            if not arg1 or not arg2:
+                self._reply(msg_id, "用法：`/wake <会话短ID> <你的指令>`\n先发 `/live` 或 `/sessions` 查看短 ID。", open_id)
+                return True
+            cid, pname, cwd = self._resolve_target_conv(arg1, event)
+            if not cid:
+                self._reply(msg_id, f"未找到会话 `{arg1}`。", open_id)
+                return True
+            ok, reason, live = common.inject_live_message(
+                cid,
+                arg2,
+                title=f"[飞书唤醒] {pname or 'workspace'}",
+                user_msg_id=msg_id,
+                open_id=open_id,
+                logger=logger,
+            )
+            sid = common.short_id(cid)
+            if ok:
+                rs = (live or {}).get("run_state", "")
+                st_cn = "执行中（已入队）" if rs == "RUN_STATE_RUNNING" else "空闲（已唤醒）"
+                bot_mid = self._reply(
+                    msg_id,
+                    f"⚡ **[{pname or 'workspace'} · #{sid}]** 已即时送达活跃窗口（原状态：{st_cn}），完成后自动汇报。\n`/peek {sid}` 可随时看实时进展。",
+                    open_id,
+                )
+                if bot_mid and cwd:
+                    common.record_message_map(bot_mid, cid, pname or "workspace", cwd)
+            else:
+                self._reply(msg_id, f"⚠️ 会话 `#{sid}` 当前不在线（{reason}），已改用后台 `agy --resume` 执行…", open_id)
+                self._dispatch_task(arg2, cid, pname or "workspace", cwd or str(Path.home()), msg_id, open_id)
+            return True
+
         return False
+
+    def _fmt_quiet_hours(self) -> str:
+        qh = common.get_quiet_hours(self.cfg)
+        if not qh.get("enabled"):
+            return "已关闭"
+        return f"{int(qh['start_hour']):02d}:00–{int(qh['end_hour']):02d}:00"
 
     def _route_message(self, event: dict[str, Any], text: str) -> tuple[str, str, str, str]:
         """Return (prompt, conv_id, project_name, cwd)."""
@@ -681,6 +925,15 @@ class Bridge:
             prow = common.find_conv_by_prefix(pinned_cid)
             if prow and Path(prow["cwd"]).is_dir():
                 return text, prow["conv_id"], prow["project_name"], prow["cwd"]
+            ep = common.get_live_endpoint(pinned_cid)
+            if ep:
+                ep_cwd = ep.get("cwd") or ""
+                if ep_cwd and Path(ep_cwd).is_dir():
+                    return text, pinned_cid, common.project_name_for_cwd(cfg, ep_cwd), ep_cwd
+            # Fresh Watchdog / live session pinned via brain/ or open presence lock before appearing in conversations table
+            if ep or common.find_transcript_path(pinned_cid) or pinned_cid in common.discover_open_session_ids():
+                pname, cwd = common.get_active_project(cfg)
+                return text, pinned_cid, pname, cwd
 
         pname, cwd = common.get_active_project(cfg)
         active_cid = common.kv_get("active_conv_id", "") or ""
@@ -689,6 +942,46 @@ class Bridge:
             if row and row["cwd"] == cwd:
                 return text, row["conv_id"], pname, cwd
         return text, "", pname, cwd
+
+    def _dispatch_message(
+        self,
+        prompt: str,
+        conv_id: str,
+        project_name: str,
+        cwd: str,
+        user_msg_id: str,
+        open_id: str,
+    ) -> None:
+        """Prefer instant `agentapi send-message` into a live terminal session; fall back to headless `agy -p`."""
+        def _worker() -> None:
+            try:
+                if conv_id:
+                    ok, _reason, live = common.inject_live_message(
+                        conv_id,
+                        prompt,
+                        title=f"[飞书指令] {project_name}",
+                        user_msg_id=user_msg_id,
+                        open_id=open_id,
+                        logger=logger,
+                    )
+                    if ok:
+                        sid = common.short_id(conv_id)
+                        rs = (live or {}).get("run_state", "")
+                        st_cn = "执行中（已实时插入）" if rs == "RUN_STATE_RUNNING" else "空闲（已即时唤醒）"
+                        bot_mid = self._reply(
+                            user_msg_id,
+                            f"⚡ **[{project_name} · #{sid}]** 已秒级送达活跃窗口（{st_cn}），完成后自动汇报。\n发 `/peek {sid}` 可随时看进展。",
+                            open_id,
+                        )
+                        if bot_mid and cwd:
+                            common.record_message_map(bot_mid, conv_id, project_name, cwd)
+                        logger.info("live-injected msg into conv=%s state=%s", sid, rs)
+                        return
+                self._run_task(prompt, conv_id, project_name, cwd, user_msg_id, open_id)
+            except Exception as exc:
+                logger.exception("error in _dispatch_message: %s", exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _dispatch_task(
         self,
@@ -808,6 +1101,26 @@ class Bridge:
             with self.running_guard:
                 self.running_tasks[task_key] = task_info
 
+            done_evt = threading.Event()
+            heartbeat_sec = int(cfg.get("headless_heartbeat_sec", 45))
+
+            def _heartbeat() -> None:
+                if heartbeat_sec <= 0 or not conv_id:
+                    return
+                if not done_evt.wait(heartbeat_sec):
+                    info = common.peek_conversation(conv_id)
+                    if info.get("found"):
+                        recent = info.get("recent_actions") or []
+                        act_line = f"\n最近动作：{recent[-1]}" if recent else ""
+                        self._reply(
+                            user_msg_id,
+                            f"🔄 **[{project_name} · #{common.short_id(conv_id)}]** 仍在执行中（已 {heartbeat_sec}s，本轮 {info.get('tool_calls_count', 0)} 步工具）{act_line}",
+                            open_id,
+                        )
+
+            hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+            hb_thread.start()
+
             timed_out = False
             try:
                 stdout, stderr = proc.communicate(timeout=timeout_sec)
@@ -819,6 +1132,7 @@ class Bridge:
                     proc.kill()
                 stdout, stderr = proc.communicate()
             finally:
+                done_evt.set()
                 with self.running_guard:
                     if self.running_tasks.get(task_key) is task_info:
                         del self.running_tasks[task_key]
@@ -845,22 +1159,31 @@ class Bridge:
                     common.kv_set("active_cwd", cwd)
                     common.kv_set("active_conv_id", new_conv_id)
 
+            footer = "—\n回复本条继续 · `/live` 活跃窗 · `/new` 开新会话"
             if task_info.get("canceled"):
-                reply_md = f"🛑 **[{project_name} · #{sid}]** 任务已手动中止（{dur_str}）"
+                header = f"🛑 **[{project_name} · #{sid}]** 任务已手动中止（{dur_str}）"
+                body = ""
             elif timed_out:
-                reply_md = f"⏱️ **[{project_name} · #{sid}]** 执行超时（>{timeout_sec}s）已中止"
+                header = f"⏱️ **[{project_name} · #{sid}]** 执行超时（>{timeout_sec}s）已中止"
+                body = ""
             elif proc.returncode != 0 or status == "ERROR":
-                detail = error_text or response_text or (stderr or "").strip()[-800:] or f"exit code {proc.returncode}"
-                reply_md = f"⚠️ **[{project_name} · #{sid}]** 执行失败（{dur_str}）\n\n{detail}"
+                header = f"⚠️ **[{project_name} · #{sid}]** 执行失败（{dur_str}）"
+                body = error_text or response_text or (stderr or "").strip()[-800:] or f"exit code {proc.returncode}"
             else:
+                header = f"✅ **[{project_name} · #{sid}]**（{dur_str}）"
                 body = response_text or "（已完成，无文本输出）"
-                reply_md = f"✅ **[{project_name} · #{sid}]**（{dur_str}）\n\n{body}"
 
-            footer = "—\n直接回复本条可继续 · `/projects` 切项目 · `/new` 开新会话"
-            reply_md = common.clean_markdown_for_lark(
-                reply_md, max_chars=int(cfg.get("max_reply_chars", 3600)), footer=footer
+            bot_msg_id = common.send_smart_lark_report(
+                cfg,
+                open_id,
+                header,
+                body,
+                title=f"{project_name} #{sid} 回复",
+                reply_to=user_msg_id,
+                footer=footer,
+                force_text=not body,
+                logger=logger,
             )
-            bot_msg_id = self._reply(user_msg_id, reply_md, open_id)
             if bot_msg_id and new_conv_id:
                 common.record_message_map(bot_msg_id, new_conv_id, project_name, cwd)
             logger.info(
@@ -907,8 +1230,11 @@ class Bridge:
         if self._try_handle_approval_text(event, text, msg_id, sender_id):
             return
 
+        if self._try_handle_window_shortcut(event, text, msg_id, sender_id):
+            return
+
         prompt, conv_id, project_name, cwd = self._route_message(event, text)
-        self._dispatch_task(prompt, conv_id, project_name, cwd, msg_id, sender_id)
+        self._dispatch_message(prompt, conv_id, project_name, cwd, msg_id, sender_id)
 
     # ---------- Event consumer loops ----------
 
@@ -928,7 +1254,7 @@ class Bridge:
                     stderr=subprocess.PIPE,
                     text=True,
                     bufsize=1,
-                    env=common.build_env(),
+                    env=common.build_env(strip_proxy=True),
                 )
                 self.card_consumer_proc = proc
             except Exception as exc:
@@ -1027,7 +1353,7 @@ class Bridge:
                     stderr=subprocess.PIPE,
                     text=True,
                     bufsize=1,
-                    env=common.build_env(),
+                    env=common.build_env(strip_proxy=True),
                 )
                 self.consumer_proc = proc
             except Exception as exc:
@@ -1074,8 +1400,16 @@ class Bridge:
                         proc.stdin.close()
                 except Exception:
                     pass
-                rc = proc.wait(timeout=5) if proc.poll() is None else proc.returncode
-                logger.warning("lark-cli event consume exited with code %s", rc)
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2)
+                        except Exception:
+                            pass
+                logger.warning("lark-cli event consume exited with code %s", proc.returncode)
                 self.consumer_proc = None
 
             if not self.stop_event.is_set():

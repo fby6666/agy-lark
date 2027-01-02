@@ -183,12 +183,19 @@ class AgyLarkTests(unittest.TestCase):
         # Hard danger command MUST trigger even without BypassSandbox, and have empty prefix (no always-allow)
         danger_payload = {
             "workspacePaths": [str(self.repo_a)],
-            "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /tmp/foo"}},
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /data/prod_dir"}},
         }
         req_danger = self.pre_tool_hook.inspect_tool_call(danger_payload)
         self.assertIsNotNone(req_danger)
         self.assertTrue(req_danger["hard_danger"])
         self.assertEqual(req_danger["prefix_key"], "")
+
+        # Safe /tmp/<subdir> cleanup should NOT be treated as hard danger
+        tmp_rm_payload = {
+            "workspacePaths": [str(self.repo_a)],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /tmp/scratch_build_01"}},
+        }
+        self.assertIsNone(self.pre_tool_hook.inspect_tool_call(tmp_rm_payload))
 
         # In-workspace write_file should NOT trigger; outside workspace MUST trigger
         in_ws = {

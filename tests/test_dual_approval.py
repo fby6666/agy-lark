@@ -152,7 +152,7 @@ class DualChannelApprovalTests(unittest.TestCase):
             },
         }
 
-    def _danger_payload(self, cmd: str = "rm -rf /tmp/demo_dir") -> dict:
+    def _danger_payload(self, cmd: str = "rm -rf /data/demo_dir") -> dict:
         return {
             "conversationId": "abcdef12-3456-7890",
             "workspacePaths": [str(self.repo_a)],
@@ -171,8 +171,9 @@ class DualChannelApprovalTests(unittest.TestCase):
         self.assertEqual(self.common.get_approve_mode({"default_approve_mode": "dual"}), "dual")
         # legacy config default_approve_mode = feishu (without explicit kv) -> dual
         self.assertEqual(self.common.get_approve_mode({"default_approve_mode": "feishu"}), "dual")
-        # missing default_approve_mode -> dual
-        self.assertEqual(self.common.get_approve_mode({}), "dual")
+        # missing default_approve_mode -> auto (smart auto-allow for routine, dual for hard danger)
+        self.assertEqual(self.common.get_approve_mode({}), "auto")
+        self.assertEqual(self.common.get_approve_mode({"default_approve_mode": "auto"}), "auto")
         # config feishu_only -> feishu
         self.assertEqual(self.common.get_approve_mode({"default_approve_mode": "feishu_only"}), "feishu")
         # config local -> local

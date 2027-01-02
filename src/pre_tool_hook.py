@@ -61,15 +61,48 @@ MACOS_APPROVAL_APPLESCRIPT = """on run argv
     end try
 end run"""
 
-HARD_DANGER_PATTERNS = [
-    re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b"),
-    re.compile(r"\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b"),
-    re.compile(r"\bgit\s+push\b[^\n]*(--force|-f\b)"),
-    re.compile(r"\bgit\s+reset\s+--hard\b"),
-    re.compile(r"\bsudo\b"),
-    re.compile(r"\bmkfs\b|\bdd\s+if="),
-    re.compile(r"\b(shutdown|reboot|halt)\b"),
-]
+SENSITIVE_HOME_FILES = {
+    ".zshrc",
+    ".bashrc",
+    ".zprofile",
+    ".bash_profile",
+    ".profile",
+    ".gitconfig",
+    ".netrc",
+}
+
+SENSITIVE_HOME_DIRS = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+)
+
+SENSITIVE_RELATIVE_FILES = (
+    (".gemini", "antigravity-cli", "settings.json"),
+    (".gemini", "config", "hooks.json"),
+)
+
+SHELL_PREFIX_KEYWORDS = {
+    "if",
+    "then",
+    "else",
+    "elif",
+    "do",
+    "while",
+    "until",
+    "time",
+    "nohup",
+    "env",
+    "command",
+    "builtin",
+    "exec",
+    "!",
+}
+
+SSH_VALUE_FLAGS = {"-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"}
+
+SAFE_TMP_TARGET_RE = re.compile(r"^/(?:private/)?tmp/[A-Za-z0-9._-]{2,}[A-Za-z0-9._/*-]*$")
+HEREDOC_START_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 
 TWO_TOKEN_CLIS = {
     "git",
@@ -90,10 +123,338 @@ TWO_TOKEN_CLIS = {
 }
 
 
-def is_hard_dangerous_cmd(cmd: str) -> bool:
-    for pat in HARD_DANGER_PATTERNS:
-        if pat.search(cmd or ""):
+SHELL_HEREDOC_KEEP_EXES = {"sh", "bash", "zsh", "dash", "ksh", "ssh"}
+ENV_VALUE_FLAGS = {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}
+
+
+def _line_without_quoted_strings(line: str) -> str:
+    out: list[str] = []
+    in_s = False
+    in_d = False
+    esc = False
+    for ch in line:
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and not in_s:
+            esc = True
+            continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+            continue
+        if ch == '"' and not in_s:
+            in_d = not in_d
+            continue
+        if not in_s and not in_d:
+            out.append(ch)
+    return "".join(out)
+
+
+def _line_feeds_shell_heredoc(unquoted_line: str) -> bool:
+    for seg in split_shell_segments(unquoted_line):
+        try:
+            toks = shlex.split(seg, comments=True)
+        except ValueError:
+            toks = seg.split()
+        for tok in toks:
+            name = Path(tok).name.lower()
+            if name in SHELL_HEREDOC_KEEP_EXES:
+                return True
+    return False
+
+
+def strip_heredoc_bodies(cmd: str) -> str:
+    """Remove non-shell heredoc bodies (e.g. `python3 - <<'PY'`) while preserving shell/ssh heredocs."""
+    if "<<" not in (cmd or ""):
+        return cmd or ""
+    out_lines: list[str] = []
+    # Queue of (delim, strip_tabs, keep_body)
+    pending_delims: list[tuple[str, bool, bool]] = []
+    for line in (cmd or "").splitlines():
+        if pending_delims:
+            delim, strip_tabs, keep_body = pending_delims[0]
+            candidate = line.lstrip("\t").rstrip("\r") if strip_tabs else line.rstrip("\r")
+            if candidate == delim or candidate.strip() == delim:
+                pending_delims.pop(0)
+                continue
+            if keep_body:
+                out_lines.append(line)
+            continue
+        out_lines.append(line)
+        unquoted = _line_without_quoted_strings(line).replace("<<<", "   ")
+        matches = list(HEREDOC_START_RE.finditer(unquoted))
+        if matches:
+            keep_body = _line_feeds_shell_heredoc(unquoted)
+            for m in matches:
+                pending_delims.append((m.group(3), m.group(1) == "-", keep_body))
+    return "\n".join(out_lines)
+
+
+def split_shell_segments(cmd: str) -> list[str]:
+    """Split a shell command into top-level segments separated by &&, ||, &, ;, |, or newline."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(cmd)
+
+    def _flush() -> None:
+        seg = "".join(buf).strip()
+        # Strip outer subshell / brace group delimiters like `(rm -rf ...)` or `{ rm -rf ...; }`
+        while len(seg) >= 2 and ((seg[0] == "(" and seg[-1] == ")") or (seg[0] == "{" and seg[-1] == "}")):
+            seg = seg[1:-1].strip()
+        seg = seg.lstrip("({").rstrip(")}").strip()
+        if seg:
+            segments.append(seg)
+        buf.clear()
+
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if ch in (";", "\n"):
+                _flush()
+                i += 1
+                continue
+            if ch == "|":
+                if i + 1 < n and cmd[i + 1] == "|":
+                    _flush()
+                    i += 2
+                    continue
+                _flush()
+                i += 1
+                continue
+            if ch == "&":
+                if i + 1 < n and cmd[i + 1] == "&":
+                    _flush()
+                    i += 2
+                    continue
+                prev_ch = cmd[i - 1] if i > 0 else ""
+                next_ch = cmd[i + 1] if i + 1 < n else ""
+                # Preserve fd redirections like 2>&1, >&2, &>, <&-
+                if prev_ch in (">", "<") or next_ch == ">":
+                    buf.append(ch)
+                    i += 1
+                    continue
+                _flush()
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    _flush()
+    return segments
+
+
+def _is_safe_tmp_target(path: str) -> bool:
+    p = (path or "").strip()
+    if not p or ".." in p or "$" in p or "`" in p or p in ("/tmp", "/tmp/", "/private/tmp", "/private/tmp/"):
+        return False
+    return bool(SAFE_TMP_TARGET_RE.match(p))
+
+
+def _is_rm_rf_dangerous(args: list[str]) -> bool:
+    has_r = False
+    has_f = False
+    targets: list[str] = []
+    end_of_opts = False
+    for tok in args:
+        if not end_of_opts and tok == "--":
+            end_of_opts = True
+            continue
+        if not end_of_opts and tok.startswith("--"):
+            if tok == "--recursive":
+                has_r = True
+            elif tok == "--force":
+                has_f = True
+            continue
+        if not end_of_opts and tok.startswith("-") and len(tok) > 1:
+            flags = tok[1:]
+            if "r" in flags or "R" in flags:
+                has_r = True
+            if "f" in flags:
+                has_f = True
+            continue
+        targets.append(tok)
+
+    if not (has_r and has_f):
+        return False
+    if not targets:
+        return True
+    return not all(_is_safe_tmp_target(t) for t in targets)
+
+
+def _extract_ssh_remote_cmd(args: list[str]) -> str:
+    idx = 0
+    end_of_opts = False
+    while idx < len(args):
+        tok = args[idx]
+        if not end_of_opts and tok == "--":
+            end_of_opts = True
+            idx += 1
+            continue
+        if not end_of_opts and tok in SSH_VALUE_FLAGS:
+            idx += 2
+            continue
+        if not end_of_opts and tok.startswith("-") and len(tok) > 1:
+            if tok[:2] in SSH_VALUE_FLAGS and len(tok) > 2:
+                idx += 1
+                continue
+            idx += 1
+            continue
+        # First non-option token is destination host; everything after is remote command
+        idx += 1
+        return " ".join(args[idx:]).strip()
+    return ""
+
+
+def _is_segment_dangerous(seg: str, depth: int = 0) -> bool:
+    if depth > 3 or not seg:
+        return False
+    try:
+        tokens = shlex.split(seg, comments=True)
+    except ValueError:
+        tokens = seg.split()
+    if not tokens:
+        return False
+
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            idx += 1
+            continue
+        if tok == "env":
+            idx += 1
+            while idx < len(tokens):
+                et = tokens[idx]
+                if et == "--":
+                    idx += 1
+                    break
+                if et in ENV_VALUE_FLAGS:
+                    idx += 2
+                    continue
+                if et.startswith("-") and len(et) > 1:
+                    idx += 1
+                    continue
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", et):
+                    idx += 1
+                    continue
+                break
+            continue
+        if tok in SHELL_PREFIX_KEYWORDS:
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return False
+
+    exe = Path(tokens[idx]).name.lower()
+    rest = tokens[idx + 1 :]
+
+    if exe in ("sudo", "doas"):
+        return True
+    if exe in ("shutdown", "reboot", "halt", "poweroff"):
+        return True
+    if exe == "mkfs" or exe.startswith("mkfs."):
+        return True
+    if exe == "dd":
+        return any(a.startswith("if=") or a.startswith("of=/dev/") for a in rest)
+    if exe == "rm":
+        return _is_rm_rf_dangerous(rest)
+    if exe == "git" and rest:
+        gi = 0
+        while gi < len(rest) and rest[gi].startswith("-"):
+            if rest[gi] in ("-C", "-c", "--git-dir", "--work-tree"):
+                gi += 2
+            else:
+                gi += 1
+        if gi < len(rest):
+            sub = rest[gi]
+            sub_args = rest[gi + 1 :]
+            if sub == "push":
+                for a in sub_args:
+                    if a in ("--force", "--force-with-lease", "-f") or a.startswith("--force="):
+                        return True
+                    if a.startswith("-") and not a.startswith("--") and "f" in a[1:]:
+                        return True
+            elif sub == "reset" and "--hard" in sub_args:
+                return True
+            elif sub == "clean":
+                for a in sub_args:
+                    if a == "--force" or (a.startswith("-") and not a.startswith("--") and "f" in a[1:]):
+                        return True
+    if exe in ("sh", "bash", "zsh", "dash", "ksh") and len(rest) >= 2:
+        for i, tok in enumerate(rest[:-1]):
+            if tok == "--":
+                break
+            if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+                return is_hard_dangerous_cmd(rest[i + 1], _depth=depth + 1)
+    if exe == "ssh" and rest:
+        remote_cmd = _extract_ssh_remote_cmd(rest)
+        if remote_cmd:
+            return is_hard_dangerous_cmd(remote_cmd, _depth=depth + 1)
+    return False
+
+
+def is_hard_dangerous_cmd(cmd: str, _depth: int = 0) -> bool:
+    """Structurally inspect shell commands for genuine destructive actions (zero heredoc/tmp false positives)."""
+    if _depth > 3 or not (cmd or "").strip():
+        return False
+    stripped = strip_heredoc_bodies(cmd)
+    for seg in split_shell_segments(stripped):
+        if _is_segment_dangerous(seg, depth=_depth):
             return True
+    return False
+
+
+def is_sensitive_write_path(target: str) -> bool:
+    if not target:
+        return False
+    try:
+        t = Path(target).expanduser().resolve()
+    except OSError:
+        return False
+    home = Path.home().resolve()
+    if str(t).startswith("/etc/") or str(t).startswith("/private/etc/"):
+        return True
+    if t.parent == home and t.name in SENSITIVE_HOME_FILES:
+        return True
+    for d in SENSITIVE_HOME_DIRS:
+        sd = (home / d).resolve()
+        if t == sd or sd in t.parents:
+            return True
+    for rel_parts in SENSITIVE_RELATIVE_FILES:
+        sf = home.joinpath(*rel_parts).resolve()
+        if t == sf:
+            return True
+    # Protect agy-lark runtime scripts & config (~/.agy-lark) from self-modification in auto mode
+    try:
+        base_dir = common.BASE_DIR.resolve()
+        if t == base_dir or base_dir in t.parents:
+            return True
+    except OSError:
+        pass
     return False
 
 
@@ -164,21 +525,23 @@ def inspect_tool_call(payload: dict[str, Any]) -> Optional[dict[str, Any]]:
 
     if tool_name in ("write_file", "edit_file"):
         target = str(args.get("Path") or "")
+        sensitive = is_sensitive_write_path(target)
         allowed_roots = list(workspace_paths) + [
             "/tmp",
             "/private/tmp",
             str(Path.home() / ".gemini" / "antigravity-cli" / "brain"),
+            str(Path.home() / ".gemini" / "antigravity" / "brain"),
         ]
-        if is_path_inside_roots(target, allowed_roots):
+        if not sensitive and is_path_inside_roots(target, allowed_roots):
             return None
         parent_dir = str(Path(target).expanduser().parent)
         return {
             "tool_name": tool_name,
-            "reason_tag": "工作区外写文件",
+            "reason_tag": "敏感文件写入" if sensitive else "工作区外写文件",
             "command_preview": target,
             "summary": f"{tool_name} -> {Path(target).name}",
-            "prefix_key": f"{tool_name}:{parent_dir}",
-            "hard_danger": False,
+            "prefix_key": "" if sensitive else f"{tool_name}:{parent_dir}",
+            "hard_danger": sensitive,
         }
 
     return None
@@ -373,6 +736,16 @@ def main() -> None:
         if os.environ.get("AGY_LARK_BRIDGE") == "1":
             emit({})
             return
+
+        # Opportunistically register live Antigravity LS endpoint for instant Feishu injection
+        try:
+            _conv_id = payload.get("conversationId", "") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+            _ws = payload.get("workspacePaths") or []
+            _cwd = payload.get("cwd") or (_ws[0] if _ws else "")
+            if _conv_id:
+                common.record_live_endpoint_from_env(_conv_id, _cwd)
+        except Exception:
+            pass
 
         cfg = common.load_config()
         approve_mode = common.get_approve_mode(cfg)

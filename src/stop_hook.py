@@ -18,13 +18,7 @@ logger = common.setup_logger("stop_hook", "stop_hook.log")
 
 
 def parse_iso_ts(ts: str) -> Optional[float]:
-    if not ts:
-        return None
-    try:
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        return dt.timestamp()
-    except Exception:
-        return None
+    return common.parse_iso_ts(ts)
 
 
 def extract_user_text(raw: str) -> str:
@@ -123,13 +117,22 @@ def main() -> None:
 
         cfg = common.load_config()
         notify_mode = common.kv_get("notify_mode", cfg.get("default_notify_mode", "tasks"))
-        if notify_mode == "off":
-            print("{}")
-            return
 
         reason = payload.get("terminationReason", "")
         fully_idle = payload.get("fullyIdle", True)
         error_msg = (payload.get("error") or "").strip()
+
+        conv_id = payload.get("conversationId", "")
+        root_conv_id = payload.get("rootConversationId", "")
+        workspace_paths = payload.get("workspacePaths") or []
+        cwd = payload.get("cwd") or (workspace_paths[0] if workspace_paths else "")
+
+        # Always refresh live Antigravity LS endpoint (even when notify_mode == "off")
+        try:
+            if conv_id and (not root_conv_id or conv_id == root_conv_id):
+                common.record_live_endpoint_from_env(conv_id, cwd)
+        except Exception:
+            pass
 
         if reason == "USER_CANCELED":
             print("{}")
@@ -138,16 +141,17 @@ def main() -> None:
             print("{}")
             return
 
-        conv_id = payload.get("conversationId", "")
-        root_conv_id = payload.get("rootConversationId", "")
         # Skip subagent stop notifications so background subagents don't spam Feishu or hijack focus
         if root_conv_id and conv_id and conv_id != root_conv_id:
             logger.info("skip subagent notify conv=%s root=%s", common.short_id(conv_id), common.short_id(root_conv_id))
             print("{}")
             return
 
-        workspace_paths = payload.get("workspacePaths") or []
-        cwd = payload.get("cwd") or (workspace_paths[0] if workspace_paths else "")
+        feishu_inj = common.pop_recent_injection(conv_id) if conv_id else None
+        if notify_mode == "off" and not feishu_inj:
+            print("{}")
+            return
+
         project_name = common.project_name_for_cwd(cfg, cwd)
         transcript_path = payload.get("transcriptPath", "")
 
@@ -170,8 +174,12 @@ def main() -> None:
                 last_summary=final_text[:240],
             )
 
-        if notify_mode == "tasks" and not is_error:
-            if tool_calls < min_tools and duration_sec < min_dur:
+        if not feishu_inj and not is_error:
+            if common.is_in_quiet_hours(cfg):
+                logger.info("skip routine notify conv=%s during quiet hours", common.short_id(conv_id))
+                print("{}")
+                return
+            if notify_mode == "tasks" and tool_calls < min_tools and duration_sec < min_dur:
                 logger.info(
                     "skip notify conv=%s (tools=%d < %d, dur=%.1fs < %.1fs)",
                     common.short_id(conv_id),
@@ -203,19 +211,27 @@ def main() -> None:
             body = final_text
 
         prompt_line = ""
-        if user_prompt:
+        if user_prompt and not feishu_inj:
             preview = user_prompt[:80] + ("…" if len(user_prompt) > 80 else "")
             prompt_line = f"> {preview}\n\n"
 
-        footer = "—\n回复本条消息继续该会话 · `/projects` 切换项目 · `/help` 查看指令"
-        full_md = f"{header}\n{prompt_line}{body}"
-        full_md = common.clean_markdown_for_lark(
-            full_md, max_chars=int(cfg.get("max_reply_chars", 3600)), footer=footer
-        )
-
-        open_id = cfg.get("notify_open_id")
+        footer = "—\n回复本条继续 · `/peek` 秒查 · `/live` 活跃窗 · `/help`"
+        open_id = (feishu_inj or {}).get("open_id") or cfg.get("notify_open_id")
+        reply_to = (feishu_inj or {}).get("user_msg_id") or ""
         if open_id:
-            sent_msg_id = common.send_lark_dm(cfg, open_id, full_md, timeout=12, logger=logger)
+            sent_msg_id = common.send_smart_lark_report(
+                cfg,
+                open_id,
+                header,
+                body,
+                title=f"{project_name} #{sid} 汇报",
+                reply_to=reply_to,
+                prompt_quote=prompt_line,
+                footer=footer,
+                render_timeout=8,
+                upload_timeout=10,
+                logger=logger,
+            )
             if sent_msg_id and conv_id:
                 common.record_message_map(sent_msg_id, conv_id, project_name, cwd)
                 pinned = common.get_pinned_conv_id()
@@ -227,11 +243,12 @@ def main() -> None:
                     common.kv_set("active_cwd", cwd)
                     common.kv_set("active_conv_id", conv_id)
                 logger.info(
-                    "sent report conv=%s project=%s msg_id=%s pinned=%s",
+                    "sent report conv=%s project=%s msg_id=%s pinned=%s inj=%s",
                     sid,
                     project_name,
                     sent_msg_id,
                     common.short_id(pinned) if pinned else "-",
+                    bool(feishu_inj),
                 )
     except Exception as exc:
         logger.exception("stop_hook error: %s", exc)

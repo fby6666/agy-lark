@@ -77,15 +77,18 @@ else
 fi
 
 echo "==> Installing scripts into $TARGET_DIR..."
-mkdir -p "$TARGET_DIR/logs"
-cp "$REPO_DIR/src/common.py" "$TARGET_DIR/common.py"
-cp "$REPO_DIR/src/stop_hook.py" "$TARGET_DIR/stop_hook.py"
-cp "$REPO_DIR/src/pre_tool_hook.py" "$TARGET_DIR/pre_tool_hook.py"
-cp "$REPO_DIR/src/bridge.py" "$TARGET_DIR/bridge.py"
-cp "$REPO_DIR/src/agy-lark" "$TARGET_DIR/agy-lark"
-chmod +x "$TARGET_DIR/stop_hook.py" "$TARGET_DIR/pre_tool_hook.py" "$TARGET_DIR/bridge.py" "$TARGET_DIR/agy-lark"
+mkdir -p "$TARGET_DIR/logs" "$TARGET_DIR/pdfs"
+chmod 700 "$TARGET_DIR"
+for f in common.py feishu_media.py stop_hook.py pre_tool_hook.py bridge.py watchdog_probe.py wake_session.py init_mission.py agy-lark; do
+  cp "$REPO_DIR/src/$f" "$TARGET_DIR/$f"
+done
+chmod +x "$TARGET_DIR/stop_hook.py" "$TARGET_DIR/pre_tool_hook.py" "$TARGET_DIR/bridge.py" \
+  "$TARGET_DIR/feishu_media.py" "$TARGET_DIR/watchdog_probe.py" "$TARGET_DIR/wake_session.py" \
+  "$TARGET_DIR/init_mission.py" "$TARGET_DIR/agy-lark"
 
-"$PY_BIN" -m py_compile "$TARGET_DIR/common.py" "$TARGET_DIR/stop_hook.py" "$TARGET_DIR/pre_tool_hook.py" "$TARGET_DIR/bridge.py"
+"$PY_BIN" -m py_compile "$TARGET_DIR/common.py" "$TARGET_DIR/feishu_media.py" \
+  "$TARGET_DIR/stop_hook.py" "$TARGET_DIR/pre_tool_hook.py" "$TARGET_DIR/bridge.py" \
+  "$TARGET_DIR/watchdog_probe.py" "$TARGET_DIR/wake_session.py" "$TARGET_DIR/init_mission.py"
 
 if [[ ! -f "$TARGET_DIR/config.json" || "$FORCE_CONFIG" == "1" ]]; then
   echo "==> Writing $TARGET_DIR/config.json..."
@@ -107,8 +110,14 @@ cfg = {
     "agy_bin": agy_bin,
     "lark_bin": lark_bin,
     "default_perm_mode": "turbo",
-    "default_approve_mode": "dual",
+    "default_approve_mode": "auto",
+    "default_report_mode": "smart",
     "default_notify_mode": "tasks",
+    "timezone_offset_hours": 8,
+    "quiet_hours": {"enabled": True, "start_hour": 0, "end_hour": 8},
+    "smart_pdf_threshold_chars": 680,
+    "smart_pdf_threshold_lines": 12,
+    "headless_heartbeat_sec": 45,
     "approval_timeout_sec": 285,
     "stop_hook_min_tool_calls": 1,
     "stop_hook_min_duration_sec": 15,
@@ -122,6 +131,8 @@ PY
 else
   echo "==> Preserving existing $TARGET_DIR/config.json (pass --force-config to overwrite)"
 fi
+chmod 600 "$TARGET_DIR/config.json" 2>/dev/null || true
+chmod 600 "$TARGET_DIR/state.db" "$TARGET_DIR/state.db-wal" "$TARGET_DIR/state.db-shm" 2>/dev/null || true
 
 echo "==> Merging Antigravity global hooks (PreToolUse + Stop) into $HOOKS_FILE..."
 mkdir -p "$(dirname "$HOOKS_FILE")"
@@ -159,7 +170,7 @@ data["agy-lark-report"] = {
         {
             "type": "command",
             "command": f"{py_bin} {stop_hook}",
-            "timeout": 20,
+            "timeout": 35,
         }
     ],
 }

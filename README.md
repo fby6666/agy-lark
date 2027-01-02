@@ -2,12 +2,11 @@
 
 **Antigravity CLI (`agy`) × 飞书 / Lark 双向操控与任务自动汇报工具**
 
-- **终端干完自动汇报**：全局 Antigravity `Stop` Hook，任意项目任务结束（或异常中断）自动提炼结论发飞书。
-- **桌面 × 飞书双通道同步审批**：全局 `PreToolUse` Hook，遇到沙盒外命令/工作区外写入/高危命令时**同时弹出原生 macOS 桌面审批框 + 推送飞书交互卡片**（并支持任意本地终端 `agy-lark approve`），**任一端先点即立即放行/拒绝，另一端自动收起或同步状态**，绝不劫持本地控制权。
-- **手机/电脑飞书随时下指令**：常驻 WebSocket 桥接守护进程，关掉终端窗口也能在飞书里远程操控本机 `agy`。
-- **多项目自由切换 & 精准续聊**：自动扫描本地 Git 仓库，支持 `/projects`、`/use`、`@项目名`、**回复机器人某条消息自动续接原项目原会话**。
-- **免反复点审批**：远程执行默认免审批（支持 `/perm turbo|auto` 随时切换），仅放行你本人的飞书 `open_id` 白名单。
-- **零第三方依赖**：纯 Python 3.9+ 标准库 + 官方 `lark-cli`，附带可复用 **Agent Skill**（`skills/agy-lark-setup/SKILL.md`）。
+- **零 ID 可视化窗口面板（手机一键选窗）**：发一句 **`在干嘛`** / **`看看窗口`** / `/live`，通过内核零锁探测 `presence/*.lock` + 实时日志自动列出电脑上开着的所有 Agent 窗口及各自正在做的事，**点飞书卡片按钮一键切窗/查进度**，或发 `切1` / `#2 指令` / `看2` 极简操控，全程不用记对话号。
+- **毫秒级活跃窗口直控（`agentapi send-message`）**：`PreToolUse` / `Stop` Hook 自动登记活跃终端的本地 LS 端点；你在飞书发消息时**秒级实时注入活跃窗口**（不干等、不抢锁、可随时中途插话指挥），离线或新会话自动兜底无头 `agy [--resume] -p`（附 45s 进度心跳）。
+- **手机端极简战报 + A4 PDF 自动排版**：短回复直接发精简纯文；长汇报或含 Markdown 表格自动提炼 **2–3 行大白话 TL;DR + Antigravity Preview 风格 A4 PDF**（零 Python 依赖，macOS/Linux 自动用 Chrome/Chromium 或 WeasyPrint 渲染，上传失败自动降级纯文），内置夜间免打扰（默认 `00:00–08:00`，你主动发消息或报错永远立即回）。
+- **智能免打扰审批（默认 `auto`）**：结构化解析 shell 命令（剥离非 shell heredoc 正文、拆段校验 `git push -f`、放行 `rm -rf /tmp/<子目录>`），常规 `ssh` / `curl` / 测试 / 临时清理静默放行，**仅真正高危命令或敏感路径（`~/.ssh`、`~/.zshrc`、`~/.agy-lark`、`hooks.json` 等）才走 Mac 桌面 + 飞书双通道审批**。
+- **内置无人值守 Watchdog 套件（`skills/agy-watchdog`）**：零 WebSocket 冲突复用 `agy-lark` 常驻桥，提供多会话状态/SSH GPU/僵死进程探针（`watchdog_probe.py`）、带安全互锁的跨会话唤醒（`wake_session.py`）和独立取证复核协议。
 
 ---
 
@@ -16,18 +15,19 @@
 ```mermaid
 flowchart LR
     subgraph Local["本机（macOS / Linux）"]
-        A["终端 agy 会话（任意项目）"] -->|"Stop Hook (~/.gemini/config/hooks.json)"| H["stop_hook.py"]
-        H -->|"写入会话映射"| DB[("SQLite WAL<br/>~/.agy-lark/state.db")]
-        B["bridge.py<br/>(launchd / systemd 常驻)"] <-->|"读写会话/项目状态"| DB
-        B -->|"agy [--resume] -p ... --output-format json"| C["无头 agy 执行"]
+        A["终端 agy 会话（多窗口）"] -->|"PreToolUse / Stop Hook"| H["pre_tool_hook.py / stop_hook.py"]
+        H -->|"登记 LS 端点 + 会话/审批状态"| DB[("SQLite WAL (0600)<br/>~/.agy-lark/state.db")]
+        B["bridge.py<br/>(launchd / systemd 常驻)"] <-->|"读写状态 & 窗口面板"| DB
+        B -->|"活跃窗优先: agentapi send-message"| A
+        B -->|"离线窗兜底: agy [--resume] -p"| C["无头 agy 执行"]
+        H & B -->|"长文/表格自动排版"| P["feishu_media.py<br/>(Chrome/WeasyPrint A4 PDF)"]
     end
 
-    H -->|"lark-cli im +messages-send --as bot"| L["飞书机器人私聊"]
-    L -->|"lark-cli event consume im.message.receive_v1"| B
-    B -->|"lark-cli im +messages-reply --as bot"| L
+    P -->|"TL;DR + A4 PDF / 短文"| L["飞书机器人私聊"]
+    L -->|"im.message.receive_v1 + card.action.trigger"| B
 ```
 
-> 关键防重设计：`bridge.py` 拉起 `agy -p` 时注入 `AGY_LARK_BRIDGE=1`，`stop_hook.py` 检测到该环境变量自动跳过，避免飞书发起的任务重复推送两条汇报。
+> 关键防重设计：`bridge.py` 拉起无头 `agy -p` 时注入 `AGY_LARK_BRIDGE=1`，`stop_hook.py` 和 `pre_tool_hook.py` 检测到该环境变量自动跳过；而通过 `agentapi send-message` 实时注入活跃终端的消息，由该终端的 `stop_hook.py` 在完成后精准回推原飞书消息（绕过免打扰与 `/notify off`）。
 
 ---
 
@@ -64,17 +64,19 @@ cd agy-lark
 
 `install.sh` 会自动完成：
 - 自动检测 `agy`、`lark-cli` 路径及你的飞书 `open_id`
-- 安装核心脚本到 `~/.agy-lark/` 并生成 `~/.agy-lark/config.json`（已存在时不会覆盖）
-- **无损合并** `Stop` Hook 到 `~/.gemini/config/hooks.json`（保留你已有的其他 Hook）
+- 安装核心脚本与 Watchdog 工具链到 `~/.agy-lark/`（锁 `0700`/`0600` 权限）并生成 `~/.agy-lark/config.json`（已存在时不会覆盖）
+- **无损合并** `PreToolUse` + `Stop` Hook 到 `~/.gemini/config/hooks.json`（保留你已有的其他 Hook）
 - 注册并启动后台常驻服务（macOS `LaunchAgent` / Linux `systemd --user`），**无需一直开着终端窗口**
 
-### 方式 2：作为 Agent Skill 交给你的 AI 自动配置
+### 方式 2：作为 Agent Skill 交给你的 AI 自动配置或启动过夜盯盘
 
-本仓库内置标准 Agent Skill：[skills/agy-lark-setup/SKILL.md](skills/agy-lark-setup/SKILL.md)。
+本仓库内置两个标准 Agent Skill：
+- **[skills/agy-lark-setup/SKILL.md](skills/agy-lark-setup/SKILL.md)**：自动安装、排查与运维飞书双向操控桥
+- **[skills/agy-watchdog/SKILL.md](skills/agy-watchdog/SKILL.md)**：多会话无人值守 Watchdog（定时巡检、SSH GPU/僵死进程探针、独立取证复核、安全互锁唤醒、A4 PDF 战报，零 WebSocket 冲突复用 `agy-lark`）
 
-将 `skills/agy-lark-setup` 复制或软链到你的全局/项目 Skills 目录（如 `~/.gemini/config/skills/` 或 `.agents/skills/`），然后直接对你的 Agent 说：
-
-> 「按 `agy-lark-setup` skill 帮我配好飞书双向操控与任务完成汇报」
+将 `skills/*` 复制或软链到 `~/.gemini/config/skills/`，即可直接对 Agent 说：
+- 「按 `agy-lark-setup` skill 帮我配好飞书双向操控」
+- 「按 `agy-watchdog` skill 帮我盯这几个实验窗口过夜」
 
 ---
 
@@ -82,21 +84,25 @@ cd agy-lark
 
 在飞书里直接私聊你的机器人即可：
 
-### 日常对话与路由
+### 日常对话与零 ID 选窗口
 | 操作方式 | 效果 |
 |---|---|
-| **直接发消息** | 在当前默认项目继续当前会话 |
+| **`在干嘛` / `看看窗口` / `/live`** | 弹出**可视化窗口面板卡片**，列出电脑上正开着的所有窗口、状态灯与正在做的事，**点按钮一键切换或看进度** |
+| **`切1`**（或刚看面板 15 分钟内回 **`1`**） | 切到并固定 1 号窗口，之后直接发消息就是跟它聊（审批指令不含数字，引用 Agent 提问回 `1` 也不会被截胡） |
+| **`#2 你的指令`** | 不切换主窗，直接给 2 号窗口毫秒级发指令 |
+| **`看2`**（或 `?2`） | 1 秒只读查看 2 号窗口最近动作与最新回复 |
+| **直接发消息** | 优先通过 `agentapi` 秒级注入当前活跃窗口；离线窗口自动走 `agy --resume` |
 | **回复机器人任意消息** | 自动精准续接**该条消息对应的项目与会话**（多项目并行不串线） |
 | **`@项目名 你的指令`** | 单次指定项目执行，不切换默认项目（例：`@my-repo 跑一下 pytest`） |
 
 ### 审批控制（Mac 桌面弹窗 × 飞书卡片 × 本地 CLI 双通道）
 | 操作 / 指令 | 说明 |
 |---|---|
-| Mac 桌面弹窗 / 飞书卡片按钮 / 回复 `y` / `ya` / `n` | `dual`（默认）模式下桌面与飞书同时生效，任意一端先处理即放行/拒绝，另一端自动取消弹窗或更新卡片（多条待审时可写 `y A2`） |
+| Mac 桌面弹窗 / 飞书卡片按钮 / 回复 `y` / `ya` / `n` | 默认 `auto` 模式下常规沙盒外命令静默放行，仅高危命令/敏感路径走双通道审批；任意一端先处理即生效，另一端自动同步（多条待审可写 `y A2`） |
 | `~/.agy-lark/agy-lark approve [<id>] [y\|ya\|n]` | 本地任意终端列出待审批列表，或直接批准/同类免问/拒绝（例：`agy-lark approve A1 y` / `agy-lark approve n`） |
-| `~/.agy-lark/agy-lark mode [dual\|local\|feishu\|auto\|off]` | 本地终端查看或切换审批模式 |
+| `~/.agy-lark/agy-lark mode [auto\|dual\|local\|feishu\|off]` | 本地终端查看或切换审批模式 |
 | `/approvals` | 在飞书查看当前待审批命令列表 |
-| `/approve [dual\|local\|feishu\|auto\|off]` | 切换审批策略：`dual`=桌面+飞书双通道（默认），`local`=仅交回 Antigravity 本地原生确认，`feishu`=仅飞书，`auto`=常规沙盒外自动放行（高危仍走双通道），`off`=关闭 |
+| `/approve [auto\|dual\|local\|feishu\|off]` | 切换审批策略：`auto`=常规沙盒外自动放行、高危/敏感路径双通道（默认），`dual`=全部沙盒外双通道，`local`=仅交回本地原生确认，`feishu`=仅飞书，`off`=关闭 |
 | `/allowlist [clear\|rm <前缀>]` | 查看或清理「同类免问」白名单 |
 
 > 💡 **启用卡片按钮一键点击**：文字回复 `y`/`ya`/`n` 开箱即用；如果想直接点卡片上的「✅ 允许本次 / 🔓 同类免问 / ❌ 拒绝」按钮，只需在飞书开放平台应用里开启一次 **`card.action.trigger`** 回调订阅（运行 `lark-cli event consume card.action.trigger --as bot --timeout 3s` 会直接打印一键开启链接）。
@@ -112,6 +118,11 @@ cd agy-lark
 ### 会话与执行控制
 | 指令 | 说明 |
 |---|---|
+| **`在干嘛` / `看看窗口` / `/live`** | **零 ID 可视化窗口面板卡片**：自动检测电脑上所有开着的窗口 + 各自正在做什么，**点按钮一键切换或看进度** |
+| **`切1`（或 `1`） / `#1 指令` / `看1`** | 手机极简数字快捷操控：切到 1 号窗 / 直接给 1 号窗下指令 / 秒查 1 号窗进度（全程无需记对话号） |
+| `/wake <编号或短ID> <指令>` | 通过 `agentapi send-message` 即时向指定活跃窗口插话/唤醒 |
+| `/report [smart\|pdf\|text]` | 切换汇报样式（默认 `smart`：短文直发，长汇报/表格自动发手机 TL;DR + A4 PDF） |
+| `/quiet [0-8\|off]` | 设置或关闭夜间免打扰时段（默认 0–8 点；你主动发消息或报错永远绕过） |
 | `/peek [短ID]`（或 `/peak`） | **1 秒只读查进度**，直接读取窗口本地 `transcript.jsonl`，不走 `agy --resume`、不卡锁 |
 | `/pin [短ID]` / `/unpin` | 固定（或取消固定）默认主干活窗口，防止多窗口结束汇报时焦点漂移 |
 | `/new [指令]` | 在当前项目新开干净会话（可直接附带首条指令） |
@@ -140,13 +151,16 @@ cd agy-lark
 # 查看守护进程状态、当前项目与最近日志
 ~/.agy-lark/agy-lark status
 
+# 查看实时活跃 Antigravity 会话（终端探针）
+~/.agy-lark/agy-lark live
+
 # 实时追踪日志
 ~/.agy-lark/agy-lark logs
 
 # 本地审批待处理命令 / 切换审批模式
 ~/.agy-lark/agy-lark approve
 ~/.agy-lark/agy-lark approve A1 y
-~/.agy-lark/agy-lark mode dual
+~/.agy-lark/agy-lark mode auto
 
 # 重启 / 停止 / 启动
 ~/.agy-lark/agy-lark restart
@@ -166,9 +180,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 欢迎提 Issue / PR 一起共建！潜在扩展方向：
-- 飞书交互卡片（Interactive Card）按钮直接切项目 / 一键中止 / 切换权限模式
 - 支持更多 Agent CLI 后端（Claude Code / Codex CLI）作为可插拔 runner
-- 长任务进度心跳推送与附件/截图回传
+- 飞书内直接上传图片/文件作为任务上下文传给本地 Agent
 
 ## License
 
